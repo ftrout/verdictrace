@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 import { z } from "zod";
 
 import { severitySchema, type Alert } from "../schema/alert.js";
@@ -57,6 +59,7 @@ export type BuiltCase = {
 };
 
 type CaseKeyInput = {
+  alert_identity?: string;
   dest_ip: string | null;
   host: string | null;
   src_ip: string | null;
@@ -170,15 +173,37 @@ function collapseMembers(alerts: readonly Alert[]): CaseMember[] {
   return members;
 }
 
+function isEntityLess(alert: Alert): boolean {
+  return (
+    alert.host === null && alert.user === null && alert.src_ip === null && alert.dest_ip === null
+  );
+}
+
+function alertIdentity(alert: Alert): string {
+  return createHash("sha256").update(duplicateKey(alert)).digest("hex");
+}
+
 function caseKey(input: CaseKeyInput): string {
-  return stableStringify({
+  const fields: {
+    alert_identity?: string;
+    dest_ip: string | null;
+    host: string | null;
+    src_ip: string | null;
+    user: string | null;
+    window_minutes: number;
+    window_start: string;
+  } = {
     dest_ip: input.dest_ip,
     host: input.host,
     src_ip: input.src_ip,
     user: input.user,
     window_minutes: input.window_minutes,
     window_start: input.window_start,
-  });
+  };
+  if (input.alert_identity !== undefined) {
+    fields.alert_identity = input.alert_identity;
+  }
+  return stableStringify(fields);
 }
 
 function buildCase(
@@ -227,6 +252,7 @@ export function groupAlerts(alerts: readonly Alert[], options: GroupOptions = {}
       user: alert.user,
       window_minutes: windowMinutes,
       window_start: windowStart,
+      ...(isEntityLess(alert) ? { alert_identity: alertIdentity(alert) } : {}),
     });
     const existing = buckets.get(key);
     if (existing === undefined) {

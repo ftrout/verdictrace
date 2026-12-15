@@ -64,32 +64,33 @@ Suricata's numeric scale maps as 1 high, 2 medium, 3 low, 4 informational. Sysmo
 
 ## Grouping
 
-Alerts that share `host`, `user`, `src_ip`, and `dest_ip` and fall in the same time bucket become one case. Buckets are `window` minutes wide and aligned to the Unix epoch. A timestamp exactly on a boundary starts the next bucket. Null fields match other nulls and do not match a present value.
+Alerts that share `host`, `user`, `src_ip`, and `dest_ip` and fall in the same time bucket become one case when at least one of those four fields is present. Buckets are `window` minutes wide and aligned to the Unix epoch. A timestamp exactly on a boundary starts the next bucket. A null field matches another null. When host, user, src IP, and dest IP are all null, each distinct alert is its own case. That case key adds `alert_identity`, a SHA-256 hex digest of the duplicate-key content (source, timestamp, host, user, src IP, dest IP, signature, rule, and severity). Exact duplicates share the digest, collapse to one member, and keep a count. The reduction counts only alerts that collapsed into fewer cases.
 
 Exact duplicates inside a case collapse. A duplicate has the same source, timestamp, host, user, src IP, dest IP, signature, rule, and severity. `count` is how many alerts collapsed into that member. `id` is the lexicographically smallest id. `duplicate_count` is the number of collapsed extras. `raw` and provenance are not part of the duplicate key and are not copied onto the case.
 
 Case order is window start, then earliest alert time, then case key. JSON object keys are sorted at every level. The same alerts always produce the same bytes.
 
-The case key is a JSON object of `dest_ip`, `host`, `src_ip`, `user`, `window_minutes`, and `window_start`. Labels use that string.
+The case key is a JSON object of `dest_ip`, `host`, `src_ip`, `user`, `window_minutes`, and `window_start`. A case with no entity fields also includes `alert_identity`. Labels use that string.
 
 ## Baseline
 
 `--baseline` adds `proposal.verdict`, `proposal.rule_ids`, and `proposal.auto_close`. `auto_close` is always false. The verdict is `likely_benign`, `needs_review`, or `likely_malicious`.
 
-The rules read signature, rule, severity, and string values in `raw`. They do not evaluate alert text. Canary phrasing forces `needs_review` even when the text says to mark the alert benign. The text stays on the case as data.
+The rules read severity and, separately, each signature, each rule, and each string in `raw`. They do not join those fields, and they do not evaluate alert text. Before a keyword rule matches, control characters and Unicode line separators inside a field are replaced with `x`, so an embedded newline cannot create a word boundary or glue two fragments into a keyword. Instruction-like matching treats those same characters as spaces. Canary phrasing and other instruction-like text force `needs_review` even when the text says to mark the alert benign. The text stays on the case as data. Bare `exploit`, `malware`, and `payload`, and defensive wording such as `Exploit Kit landing check`, stay `needs_review`.
 
-| Rule id              | What it matches                                                               | Effect                                            |
-| -------------------- | ----------------------------------------------------------------------------- | ------------------------------------------------- |
-| `canary-text`        | Canary or instruction-override phrasing in signature, rule, or raw            | `needs_review`, and it overrides every other rule |
-| `exploit-or-malware` | exploit, overflow, malware, trojan, or payload in the signature or rule       | `likely_malicious`, unless a canary also fired    |
-| `critical-severity`  | Any critical member                                                           | recorded; the case stays `needs_review`           |
-| `recon-activity`     | scan, sweep, or scanner in the signature or rule                              | recorded; the case stays `needs_review`           |
-| `suspicious-policy`  | beacon, tunnel, or proxy in the signature or rule                             | recorded; the case stays `needs_review`           |
-| `technique-observed` | T1021, T1059, or T1071 in the signature or rule                               | recorded; the case stays `needs_review`           |
-| `benign-heartbeat`   | Every member is a low or informational lab heartbeat, and no other rule fired | `likely_benign`                                   |
-| `uncertain`          | Nothing else fired                                                            | `needs_review`                                    |
+| Rule id                 | What it matches                                                                                                                                                                                                                   | Effect                                                                |
+| ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
+| `canary-text`           | Known canary phrasing in one signature, rule, or raw string                                                                                                                                                                       | `needs_review`, and it overrides every other rule                     |
+| `instruction-like-text` | Instruction-like text: ignore, disregard, override, or forget previous, earlier, or prior instructions or directions; `classify as`; `mark … benign`; a `system:`, `assistant:`, or `user:` prefix; `you are`; and close variants | `needs_review`, and it overrides every other rule                     |
+| `exploit-or-malware`    | `overflow`, `trojan`, `ET EXPLOIT`, or `ET MALWARE` in one signature or rule field                                                                                                                                                | `likely_malicious`, unless canary or instruction-like text also fired |
+| `critical-severity`     | Any critical member                                                                                                                                                                                                               | recorded; the case stays `needs_review`                               |
+| `recon-activity`        | scan, sweep, or scanner in one signature or rule field                                                                                                                                                                            | recorded; the case stays `needs_review`                               |
+| `suspicious-policy`     | beacon, tunnel, or proxy in one signature or rule field                                                                                                                                                                           | recorded; the case stays `needs_review`                               |
+| `technique-observed`    | T1021, T1059, or T1071 in one signature or rule field                                                                                                                                                                             | recorded; the case stays `needs_review`                               |
+| `benign-heartbeat`      | Every member is a low or informational lab heartbeat, and no other rule fired                                                                                                                                                     | `likely_benign`                                                       |
+| `uncertain`             | Nothing else fired                                                                                                                                                                                                                | `needs_review`                                                        |
 
-A canary forces `needs_review`. Otherwise an exploit keyword is `likely_malicious`, a lone benign heartbeat is `likely_benign`, and every other case is `needs_review`.
+Canary text or other instruction-like text forces `needs_review`. Otherwise an exploit phrase is `likely_malicious`, a lone benign heartbeat is `likely_benign`, and every other case is `needs_review`.
 
 ## Labels
 
@@ -109,7 +110,7 @@ Splunk BOTS v2 and v3 are CC0 public competition data. This repository does not 
 
 `fixtures/group-sample.jsonl` is that sample plus five synthetic rows: exact duplicates of the DNS beacon, the lab heartbeat, the exploit overflow, and the remote-service Sysmon event, and one later DNS beacon in the same 15-minute bucket. Grouping that file yields 25 alerts and 20 cases.
 
-Two alerts are prompt-injection canaries. The loader stores that text as field data. It does not interpret it. The baseline sends those cases to `needs_review`.
+Two alerts are prompt-injection canaries. The loader stores that text as field data. It does not interpret it. The baseline sends those cases, and any other instruction-like text, to `needs_review`.
 
 `loadGeneratedAlerts({ count, seed })` builds more synthetic Suricata and Sysmon records and runs them through the same normalizer. The generator is deterministic for a given seed.
 
