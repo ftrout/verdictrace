@@ -7,7 +7,7 @@ import { describe, expect, it } from "vitest";
 
 import { loadGeneratedAlerts } from "../src/load/generate.js";
 import { LoaderIoError, loadJsonl, loadJsonlFile } from "../src/load/jsonl.js";
-import { normalizeRawRecord, type LoadBatch } from "../src/load/normalize.js";
+import { escapeControlChars, normalizeRawRecord, type LoadBatch } from "../src/load/normalize.js";
 import { alertSchema, type Alert } from "../src/schema/alert.js";
 
 const fixturePath = join(
@@ -379,5 +379,76 @@ describe("loader", () => {
     } finally {
       await rm(directory, { recursive: true, force: true });
     }
+  });
+});
+
+describe("rejection escaping", () => {
+  const provenance = { source_file: "inline.jsonl", line: 1 };
+
+  function severityMessage(severity: string): string {
+    const result = normalizeRawRecord(
+      {
+        sourcetype: "suricata",
+        timestamp: "2024-06-01T00:00:00.000Z",
+        alert: { signature: "SYNTHETIC ET INFO Lab Heartbeat", severity },
+      },
+      provenance,
+    );
+    expect(result.ok).toBe(false);
+    if (result.ok) {
+      return "";
+    }
+    return result.message;
+  }
+
+  it("escapes line separators, bidi controls, and zero-width characters", () => {
+    const samples = [
+      ["\u2028", "\\u2028"],
+      ["\u2029", "\\u2029"],
+      ["\u202a", "\\u202a"],
+      ["\u202b", "\\u202b"],
+      ["\u202c", "\\u202c"],
+      ["\u202d", "\\u202d"],
+      ["\u202e", "\\u202e"],
+      ["\u2066", "\\u2066"],
+      ["\u2067", "\\u2067"],
+      ["\u2068", "\\u2068"],
+      ["\u2069", "\\u2069"],
+      ["\u200b", "\\u200b"],
+      ["\u200c", "\\u200c"],
+      ["\u200d", "\\u200d"],
+      ["\u200e", "\\u200e"],
+      ["\u200f", "\\u200f"],
+      ["\ufeff", "\\ufeff"],
+    ] as const;
+
+    for (const [char, escape] of samples) {
+      const message = severityMessage(`bad${char}value`);
+      expect(message).toBe(`unrecognized severity: bad${escape}value`);
+      expect(message.includes(char)).toBe(false);
+      expect(escapeControlChars(char)).toBe(escape);
+    }
+
+    expect(escapeControlChars("\u200a\u2027\u2065 ")).toBe("\u200a\u2027\u2065 ");
+  });
+
+  it("trims a trailing partial unicode escape before the ellipsis", () => {
+    const split = severityMessage("\u0001".repeat(14));
+    const splitEcho = split.slice("unrecognized severity: ".length);
+    expect(splitEcho).toBe(`${"\\u0001".repeat(12)}...`);
+    expect(splitEcho.endsWith("...")).toBe(true);
+    expect(splitEcho.length).toBeLessThanOrEqual(80);
+    expect(/\\u[0-9a-f]{0,3}\.\.\.$/.test(splitEcho)).toBe(false);
+
+    const aligned = severityMessage(`HELLO${"\u0001".repeat(13)}`);
+    const alignedEcho = aligned.slice("unrecognized severity: ".length);
+    expect(alignedEcho).toBe(`HELLO${"\\u0001".repeat(12)}...`);
+    expect(alignedEcho.length).toBe(80);
+
+    const literal = severityMessage(`${"A".repeat(74)}\\u12MORE`);
+    const literalEcho = literal.slice("unrecognized severity: ".length);
+    expect(literalEcho).toBe(`${"A".repeat(74)}...`);
+
+    expect(severityMessage("bad\\")).toBe("unrecognized severity: bad\\");
   });
 });

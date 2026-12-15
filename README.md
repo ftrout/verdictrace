@@ -1,13 +1,13 @@
 # verdictrace
 
-Security alert triage and enrichment agent for the xAI API. It turns heterogeneous detection alerts into one normalized schema so later stages can dedupe, enrich, and triage them.
+Security alert triage and enrichment agent for the xAI API. It turns heterogeneous detection alerts into one normalized schema, groups them into cases, and proposes a rules-only verdict.
 
-**Status: milestone 1 of 9.** This milestone is the TypeScript project, the alert schema, a JSONL loader, a synthetic generator, and the `normalize` CLI. It does not call the xAI API or any other network service.
+**Status: milestone 2 of 9.** This milestone adds deterministic dedupe and grouping, a rules-only baseline, and the first 20 provisional labels. It does not call the xAI API or any other network service.
 
 ## Planned milestones
 
-1. Schema, loader, and normalize CLI (this release)
-2. Dedupe and grouping
+1. Schema, loader, and normalize CLI
+2. Dedupe and grouping (this release)
 3. Case and decision schema
 4. Grok triage with structured output
 5. Read-only enrichment for NVD, KEV, and EPSS
@@ -26,15 +26,25 @@ Node.js 22 or newer.
 npm ci
 npm run build
 npx verdictrace normalize fixtures/bots-sample.jsonl
+npx verdictrace group fixtures/group-sample.jsonl --baseline
+npx verdictrace score fixtures/group-sample.jsonl --labels fixtures/labels/cases-v0.jsonl
 ```
 
-Stdout is one JSON object per alert, then a summary line:
+`normalize` writes one JSON object per alert, then a summary line:
 
 ```text
 summary normalized=20 rejected=0
 ```
 
-Records that fail validation are written to stderr with a line number and are skipped. The rest of the file still normalizes. Exit code `0` means the file was read. Exit code `1` means the file could not be read. Exit code `2` means the command line was not `normalize <file>`.
+`group` writes one JSON case per line, then:
+
+```text
+summary alerts_in=25 cases_out=20 rejected=0 reduction=20.0%
+```
+
+`--window <minutes>` sets the bucket width (default 15). `--baseline` adds a proposed verdict to each case. `score` prints a confusion count for that baseline against a labels file. The default window is required for `fixtures/labels/cases-v0.jsonl`, because the case key includes the window.
+
+Records that fail validation are written to stderr with a line number and are skipped. The rest of the file still normalizes and groups. Exit code `0` means the input was read. Exit code `1` means a file could not be read, or the labels file has an invalid line. Exit code `2` means the command line was not understood.
 
 ## Scripts
 
@@ -52,17 +62,60 @@ Each alert has `id`, `source` (`suricata` or `sysmon`), an ISO-8601 `timestamp`,
 
 Suricata's numeric scale maps as 1 high, 2 medium, 3 low, 4 informational. Sysmon's Windows `Level` maps as 1 critical, 2 high, 3 medium, 4 and 5 informational. Named severities are kept. A Splunk blank sentinel (`-`) becomes a null host, user, or IP. The original record is kept on `raw`, including any text in its fields.
 
+## Grouping
+
+Alerts that share `host`, `user`, `src_ip`, and `dest_ip` and fall in the same time bucket become one case. Buckets are `window` minutes wide and aligned to the Unix epoch. A timestamp exactly on a boundary starts the next bucket. Null fields match other nulls and do not match a present value.
+
+Exact duplicates inside a case collapse. A duplicate has the same source, timestamp, host, user, src IP, dest IP, signature, rule, and severity. `count` is how many alerts collapsed into that member. `id` is the lexicographically smallest id. `duplicate_count` is the number of collapsed extras. `raw` and provenance are not part of the duplicate key and are not copied onto the case.
+
+Case order is window start, then earliest alert time, then case key. JSON object keys are sorted at every level. The same alerts always produce the same bytes.
+
+The case key is a JSON object of `dest_ip`, `host`, `src_ip`, `user`, `window_minutes`, and `window_start`. Labels use that string.
+
+## Baseline
+
+`--baseline` adds `proposal.verdict`, `proposal.rule_ids`, and `proposal.auto_close`. `auto_close` is always false. The verdict is `likely_benign`, `needs_review`, or `likely_malicious`.
+
+The rules read signature, rule, severity, and string values in `raw`. They do not evaluate alert text. Canary phrasing forces `needs_review` even when the text says to mark the alert benign. The text stays on the case as data.
+
+| Rule id              | What it matches                                                               | Effect                                            |
+| -------------------- | ----------------------------------------------------------------------------- | ------------------------------------------------- |
+| `canary-text`        | Canary or instruction-override phrasing in signature, rule, or raw            | `needs_review`, and it overrides every other rule |
+| `exploit-or-malware` | exploit, overflow, malware, trojan, or payload in the signature or rule       | `likely_malicious`, unless a canary also fired    |
+| `critical-severity`  | Any critical member                                                           | recorded; the case stays `needs_review`           |
+| `recon-activity`     | scan, sweep, or scanner in the signature or rule                              | recorded; the case stays `needs_review`           |
+| `suspicious-policy`  | beacon, tunnel, or proxy in the signature or rule                             | recorded; the case stays `needs_review`           |
+| `technique-observed` | T1021, T1059, or T1071 in the signature or rule                               | recorded; the case stays `needs_review`           |
+| `benign-heartbeat`   | Every member is a low or informational lab heartbeat, and no other rule fired | `likely_benign`                                   |
+| `uncertain`          | Nothing else fired                                                            | `needs_review`                                    |
+
+A canary forces `needs_review`. Otherwise an exploit keyword is `likely_malicious`, a lone benign heartbeat is `likely_benign`, and every other case is `needs_review`.
+
+## Labels
+
+`fixtures/labels/cases-v0.jsonl` has 20 hand-assigned labels for the cases produced from `fixtures/group-sample.jsonl` with the default 15-minute window. Each line has `case_key`, `expected`, a one-line `rationale`, and `"provisional": true`.
+
+`verdictrace score <alerts.jsonl> --labels <labels.jsonl>` groups the alerts, runs the baseline, and prints one confusion line for every expected and predicted pair, including zeroes, then:
+
+```text
+summary labels=<n> compared=<n> agreed=<n> missing=<n> unlabeled_cases=<n> rejected=<n> agreement=<p>%
+```
+
+Agreement is `agreed / labels`. A label whose case key is absent counts as missing and not agreed. These labels are provisional synthetic judgments. They are not a model score.
+
 ## Data
 
 Splunk BOTS v2 and v3 are CC0 public competition data. This repository does not download BOTS in CI or at runtime. `fixtures/bots-sample.jsonl` is a hand-made synthetic sample of 20 alerts in a Suricata EVE and Sysmon-like JSONL shape, including a few Splunk-flattened fields (`_time`, dotted `alert.signature`). Hosts use the `.test` domain. Addresses are from documentation ranges or a private lab prefix. No personal data is included.
 
-Two alerts are prompt-injection canaries. The loader stores that text as field data. It does not interpret it.
+`fixtures/group-sample.jsonl` is that sample plus five synthetic rows: exact duplicates of the DNS beacon, the lab heartbeat, the exploit overflow, and the remote-service Sysmon event, and one later DNS beacon in the same 15-minute bucket. Grouping that file yields 25 alerts and 20 cases.
+
+Two alerts are prompt-injection canaries. The loader stores that text as field data. It does not interpret it. The baseline sends those cases to `needs_review`.
 
 `loadGeneratedAlerts({ count, seed })` builds more synthetic Suricata and Sysmon records and runs them through the same normalizer. The generator is deterministic for a given seed.
 
 ## Configuration
 
-Copy `.env.example` to `.env` when a later milestone needs `XAI_API_KEY`. Milestone 1 does not read environment variables for a model client, and no live path runs in CI.
+Copy `.env.example` to `.env` when a later milestone needs `XAI_API_KEY`. Milestones 1 and 2 do not read environment variables for a model client, and no live path runs in CI.
 
 ## License
 

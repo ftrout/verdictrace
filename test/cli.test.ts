@@ -137,11 +137,12 @@ describe("normalize CLI", () => {
   it("returns 2 for missing, unknown, and extra arguments", async () => {
     const missing = capture();
     expect(await runCli([], missing.io)).toBe(2);
-    expect(missing.stderr()).toContain("Usage: verdictrace normalize <file>");
+    expect(missing.stderr()).toContain("Usage: verdictrace <command> [options]");
+    expect(missing.stderr()).toContain("normalize <file>");
 
     const unknown = capture();
     expect(await runCli(["frob"], unknown.io)).toBe(2);
-    expect(unknown.stderr()).toContain("Usage: verdictrace normalize <file>");
+    expect(unknown.stderr()).toContain("Usage: verdictrace <command> [options]");
 
     const extra = capture();
     expect(await runCli(["normalize", fixturePath, "extra"], extra.io)).toBe(2);
@@ -191,10 +192,37 @@ describe("normalize CLI", () => {
     }
   });
 
+  it("escapes control characters in a missing-file path", async () => {
+    const missing = join(
+      tmpdir(),
+      "verdictrace-missing-\u0001-\u2028-\u2029-\u202e-\u2066-\u200b-\ufeff.jsonl",
+    );
+    const captured = capture();
+    const code = await runCli(["normalize", missing], captured.io);
+    const stderr = captured.stderr();
+
+    expect(code).toBe(1);
+    expect(captured.stdout()).toBe("");
+    expect(stderr).toContain("ENOENT");
+    expect(stderr).toContain("\\u0001");
+    expect(stderr).toContain("\\u2028");
+    expect(stderr).toContain("\\u2029");
+    expect(stderr).toContain("\\u202e");
+    expect(stderr).toContain("\\u2066");
+    expect(stderr).toContain("\\u200b");
+    expect(stderr).toContain("\\ufeff");
+    for (const raw of ["\u0001", "\u2028", "\u2029", "\u202e", "\u2066", "\u200b", "\ufeff"]) {
+      expect(stderr.includes(raw)).toBe(false);
+    }
+    expect(Buffer.from(stderr, "utf8").filter((byte) => byte === 0x0a)).toHaveLength(1);
+  });
+
   it("prints usage and returns 0 for help", async () => {
     const captured = capture();
     expect(await runCli(["--help"], captured.io)).toBe(0);
-    expect(captured.stdout()).toContain("Usage: verdictrace normalize <file>");
+    expect(captured.stdout()).toContain("Usage: verdictrace <command> [options]");
+    expect(captured.stdout()).toContain("group <file> [--window <minutes>] [--baseline]");
+    expect(captured.stdout()).toContain("score <file> --labels <file> [--window <minutes>]");
     expect(captured.stderr()).toBe("");
   });
 });

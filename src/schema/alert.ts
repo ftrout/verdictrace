@@ -11,8 +11,9 @@ export const provenanceSchema = z.strictObject({
   line: z.number().int().positive(),
 });
 
-// TODO(milestone 3): Case groups related alerts after dedupe. A decision schema
-// will record triage disposition, confidence, and rationale. Not implemented.
+// Grouping and the rules-only baseline live in src/group and src/baseline.
+// TODO(milestone 3): a decision schema will record triage disposition, confidence,
+// and rationale. A baseline proposal is not that decision and never closes a case.
 export const alertSchema = z
   .strictObject({
     id: z.string().min(1),
