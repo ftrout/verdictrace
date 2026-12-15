@@ -1,6 +1,11 @@
 import { readFile } from "node:fs/promises";
 
-import { normalizeRawRecord, type LoadBatch, type RejectedRecord } from "./normalize.js";
+import {
+  escapeControlChars,
+  normalizeRawRecord,
+  type LoadBatch,
+  type RejectedRecord,
+} from "./normalize.js";
 
 export class LoaderIoError extends Error {
   readonly path: string;
@@ -48,7 +53,7 @@ export function loadJsonl(text: string, sourceFile: string): LoadBatch {
       const detail = error instanceof Error ? error.message : "parse error";
       rejected.push({
         line: lineNumber,
-        message: `line ${lineNumber}: invalid JSON: ${detail}`,
+        message: `line ${lineNumber}: invalid JSON: ${escapeControlChars(detail)}`,
       });
       continue;
     }

@@ -1,5 +1,5 @@
 import { LoaderIoError, loadJsonlFile } from "./load/jsonl.js";
-import type { LoadBatch } from "./load/normalize.js";
+import { escapeControlChars, type LoadBatch } from "./load/normalize.js";
 
 export type CliIo = {
   stdout: (chunk: string) => void;
@@ -48,7 +48,7 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
   }
   io.stdout(`summary normalized=${batch.alerts.length} rejected=${batch.rejected.length}\n`);
   for (const rejected of batch.rejected) {
-    io.stderr(`${rejected.message}\n`);
+    io.stderr(`${escapeControlChars(rejected.message)}\n`);
   }
   return 0;
 }

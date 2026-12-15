@@ -85,4 +85,31 @@ describe("alert schema", () => {
     const parsed = alertSchema.safeParse(validAlert({ provenance: { source_file: "", line: 2 } }));
     expect(parsed.success).toBe(false);
   });
+
+  it("rejects an unknown key", () => {
+    const alert = alertSchema.safeParse({ ...validAlert(), extra: true });
+    expect(alert.success).toBe(false);
+    if (!alert.success) {
+      expect(alert.error.issues.some((issue) => issue.code === "unrecognized_keys")).toBe(true);
+    }
+
+    const provenance = alertSchema.safeParse({
+      ...validAlert(),
+      provenance: { source_file: "a.jsonl", line: 1, extra: true },
+    });
+    expect(provenance.success).toBe(false);
+  });
+
+  it("rejects a source other than suricata or sysmon", () => {
+    const parsed = alertSchema.safeParse({ ...validAlert(), source: "zeek" });
+    expect(parsed.success).toBe(false);
+  });
+
+  it("rejects an IP that is not IPv4 or IPv6", () => {
+    expect(alertSchema.safeParse({ ...validAlert(), src_ip: "not-an-ip" }).success).toBe(false);
+    expect(alertSchema.safeParse({ ...validAlert(), dest_ip: "999.1.1.1" }).success).toBe(false);
+    expect(alertSchema.safeParse({ ...validAlert(), src_ip: null, dest_ip: null }).success).toBe(
+      true,
+    );
+  });
 });
