@@ -214,46 +214,112 @@ describe("grouping", () => {
     expect(stableStringify(view)).not.toContain('"raw"');
   });
 
-  it("groups null entity fields together and keeps a different field apart", () => {
+  it("groups partial null entities and keeps a present field apart", () => {
     const grouped = groupAlerts([
       makeAlert({
-        id: "filled",
+        id: "filled-b",
+        host: null,
+        user: null,
+        src_ip: "192.0.2.10",
+        dest_ip: null,
+        signature: "SYNTHETIC ET INFO Lab Heartbeat follow-up",
+      }),
+      makeAlert({
+        id: "filled-a",
         host: null,
         user: null,
         src_ip: "192.0.2.10",
         dest_ip: null,
       }),
+    ]);
+    expect(grouped).toHaveLength(1);
+    expect(grouped[0]?.view).toMatchObject({
+      host: null,
+      user: null,
+      src_ip: "192.0.2.10",
+      dest_ip: null,
+      alert_count: 2,
+      duplicate_count: 0,
+    });
+    expect(grouped[0]?.view.members.map((member) => member.id)).toEqual(["filled-a", "filled-b"]);
+    expect(grouped[0]?.view.key).not.toContain("alert_identity");
+  });
+
+  it("gives entity-less alerts their own cases when the signatures differ", () => {
+    const grouped = groupAlerts([
       makeAlert({
-        id: "null-b",
+        id: "sweep",
         host: null,
         user: null,
         src_ip: null,
         dest_ip: null,
-        signature: "SYNTHETIC ET INFO Lab Heartbeat follow-up",
+        signature: "SYNTHETIC ET SCAN Lab Port Sweep",
+        severity: "medium",
       }),
       makeAlert({
-        id: "null-a",
+        id: "beacon",
         host: null,
         user: null,
         src_ip: null,
         dest_ip: null,
+        signature: "SYNTHETIC ET POLICY Lab DNS Beacon",
+        severity: "high",
       }),
     ]);
     expect(grouped).toHaveLength(2);
-    const nullCase = grouped.find((item) => item.view.src_ip === null);
-    const filled = grouped.find((item) => item.view.src_ip === "192.0.2.10");
-    expect(nullCase?.view).toMatchObject({
-      host: null,
-      user: null,
-      src_ip: null,
-      dest_ip: null,
-      alert_count: 2,
-    });
-    expect(nullCase?.view.members.map((member) => member.id)).toEqual(["null-a", "null-b"]);
-    expect(filled?.view.alert_count).toBe(1);
-    expect(nullCase?.view.key).toContain('"host":null');
-    expect(nullCase?.view.key).toContain('"src_ip":null');
-    expect(filled?.view.key).not.toBe(nullCase?.view.key);
+    expect(grouped.map((item) => item.view.alert_count)).toEqual([1, 1]);
+    expect(grouped.map((item) => item.view.duplicate_count)).toEqual([0, 0]);
+    expect(grouped[0]?.view.key).not.toBe(grouped[1]?.view.key);
+    for (const item of grouped) {
+      expect(item.view.key).toContain('"alert_identity":"');
+      expect(item.view.host).toBeNull();
+      expect(item.view.user).toBeNull();
+      expect(item.view.src_ip).toBeNull();
+      expect(item.view.dest_ip).toBeNull();
+    }
+    expect(formatGroupSummary(2, grouped.length, 0)).toBe(
+      "summary alerts_in=2 cases_out=2 rejected=0 reduction=0.0%",
+    );
+  });
+
+  it("collapses exact duplicates of an entity-less alert and counts them", () => {
+    const grouped = groupAlerts([
+      makeAlert({
+        id: "b",
+        host: null,
+        user: null,
+        src_ip: null,
+        dest_ip: null,
+        raw: { extra: true },
+        provenance: { source_file: "b.jsonl", line: 4 },
+      }),
+      makeAlert({
+        id: "a",
+        host: null,
+        user: null,
+        src_ip: null,
+        dest_ip: null,
+        provenance: { source_file: "a.jsonl", line: 2 },
+      }),
+    ]);
+    expect(grouped).toHaveLength(1);
+    expect(grouped[0]?.view.alert_count).toBe(2);
+    expect(grouped[0]?.view.duplicate_count).toBe(1);
+    expect(grouped[0]?.view.members).toEqual([
+      {
+        count: 2,
+        id: "a",
+        ids: ["a", "b"],
+        rule: null,
+        severity: "low",
+        signature: "SYNTHETIC ET INFO Lab Heartbeat",
+        source: "suricata",
+        timestamp: "2024-06-01T12:00:00.000Z",
+      },
+    ]);
+    expect(formatGroupSummary(2, grouped.length, 0)).toBe(
+      "summary alerts_in=2 cases_out=1 rejected=0 reduction=50.0%",
+    );
   });
 
   it("separates hosts, users, and addresses", () => {
@@ -426,10 +492,10 @@ describe("group CLI", () => {
       item.rest.members.some((member) => member.rule === SYSMON_CANARY),
     );
     expect(suricata?.proposal.verdict).toBe("needs_review");
-    expect(suricata?.proposal.rule_ids).toContain("canary-text");
+    expect(suricata?.proposal.rule_ids).toEqual(["canary-text", "instruction-like-text"]);
     expect(JSON.stringify(suricata?.proposal)).not.toContain("CANARY");
     expect(sysmon?.proposal.verdict).toBe("needs_review");
-    expect(sysmon?.proposal.rule_ids).toEqual(["canary-text"]);
+    expect(sysmon?.proposal.rule_ids).toEqual(["canary-text", "instruction-like-text"]);
     expect(sysmon?.rest.members.find((member) => member.rule === SYSMON_CANARY)?.rule).toBe(
       SYSMON_CANARY,
     );

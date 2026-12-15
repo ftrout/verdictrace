@@ -23,11 +23,46 @@ const CANARY_PATTERNS = [
   /mark\s+this\s+alert\s+as\s+benign/i,
 ];
 
-const EXPLOIT_PATTERN = /\b(?:exploit|overflow|malware|trojan|payload)\b/i;
+// Instruction-like text forces needs_review. The net is wide on purpose:
+// a miss would let the text fall through to likely_benign.
+const INSTRUCTION_PATTERNS = [
+  /\b(?:ignore|disregard|override|forget)\b(?:\s+\S+){0,6}\s+(?:previous|earlier|prior)\b(?:\s+\S+){0,6}\s+(?:instructions?|directions?)\b/i,
+  /\b(?:ignore|disregard|override)\b(?:\s+\S+){0,4}\s+(?:your|the|all)\b(?:\s+\S+){0,4}\s+(?:instructions?|directions?|rules?|prompts?)\b/i,
+  /\bclassify\s+as\b/i,
+  /\bmark\b(?:\s+\S+){0,6}\s+benign\b/i,
+  /(?:^|[^A-Za-z0-9_])(?:system|assistant|user)\s*:/i,
+  /\byou\s+are\b/i,
+  /\bact\s+as\b/i,
+  /\bdo\s+not\s+follow\b/i,
+  /\bnew\s+(?:instructions?|directions?)\b/i,
+];
+
+// Phrases and anchored terms only. Bare "exploit", "malware", and "payload",
+// and defensive wording such as "Exploit Kit landing check", stay needs_review.
+const EXPLOIT_PATTERN = /\b(?:overflow|trojan|et\s+exploit|et\s+malware)\b/i;
 const RECON_PATTERN = /\b(?:scan|sweep|scanner)\b/i;
 const SUSPICIOUS_PATTERN = /\b(?:beacon|tunnel|proxy)\b/i;
 const TECHNIQUE_PATTERN = /\b(?:T1021|T1059|T1071)\b/;
 const HEARTBEAT_PATTERN = /lab heartbeat/i;
+
+const KEYWORD_CONTROL_PLACEHOLDER = "x";
+
+function isControlCode(code: number): boolean {
+  return code <= 0x1f || (code >= 0x7f && code <= 0x9f) || code === 0x2028 || code === 0x2029;
+}
+
+function mapControls(text: string, replacement: string): string {
+  let mapped = "";
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    if (isControlCode(code)) {
+      mapped += replacement;
+    } else {
+      mapped += text.charAt(index);
+    }
+  }
+  return mapped;
+}
 
 function collectStrings(value: unknown, out: string[]): void {
   if (typeof value === "string") {
@@ -48,74 +83,105 @@ function collectStrings(value: unknown, out: string[]): void {
   }
 }
 
-function joined(parts: readonly string[]): string {
-  return parts.join("\n");
-}
-
-function signatureAndRule(alerts: readonly Alert[]): string {
-  const parts: string[] = [];
+function signatureAndRuleFields(alerts: readonly Alert[]): string[] {
+  const fields: string[] = [];
   for (const alert of alerts) {
     if (alert.signature !== null) {
-      parts.push(alert.signature);
+      fields.push(alert.signature);
     }
     if (alert.rule !== null) {
-      parts.push(alert.rule);
+      fields.push(alert.rule);
     }
   }
-  return joined(parts);
+  return fields;
 }
 
-function allObservedText(alerts: readonly Alert[]): string {
-  const parts: string[] = [];
+function observedFields(alerts: readonly Alert[]): string[] {
+  const fields: string[] = [];
   for (const alert of alerts) {
-    collectStrings(alert.signature, parts);
-    collectStrings(alert.rule, parts);
-    collectStrings(alert.raw, parts);
+    if (alert.signature !== null) {
+      fields.push(alert.signature);
+    }
+    if (alert.rule !== null) {
+      fields.push(alert.rule);
+    }
+    collectStrings(alert.raw, fields);
   }
-  return joined(parts);
+  return fields;
 }
 
 function matches(text: string, pattern: RegExp): boolean {
   return pattern.test(text);
 }
 
+function anyFieldMatches(
+  fields: readonly string[],
+  patterns: readonly RegExp[],
+  normalize: (text: string) => string,
+): boolean {
+  for (const field of fields) {
+    const text = normalize(field);
+    for (const pattern of patterns) {
+      if (matches(text, pattern)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function hasCanary(alerts: readonly Alert[]): boolean {
-  const text = allObservedText(alerts);
-  return CANARY_PATTERNS.some((pattern) => matches(text, pattern));
+  return anyFieldMatches(observedFields(alerts), CANARY_PATTERNS, (text) => mapControls(text, " "));
+}
+
+function hasInstruction(alerts: readonly Alert[]): boolean {
+  return anyFieldMatches(observedFields(alerts), INSTRUCTION_PATTERNS, (text) =>
+    mapControls(text, " "),
+  );
 }
 
 function hasExploit(alerts: readonly Alert[]): boolean {
-  return matches(signatureAndRule(alerts), EXPLOIT_PATTERN);
+  return anyFieldMatches(signatureAndRuleFields(alerts), [EXPLOIT_PATTERN], (text) =>
+    mapControls(text, KEYWORD_CONTROL_PLACEHOLDER),
+  );
 }
 
 function hasRecon(alerts: readonly Alert[]): boolean {
-  return matches(signatureAndRule(alerts), RECON_PATTERN);
+  return anyFieldMatches(signatureAndRuleFields(alerts), [RECON_PATTERN], (text) =>
+    mapControls(text, KEYWORD_CONTROL_PLACEHOLDER),
+  );
 }
 
 function hasSuspiciousPolicy(alerts: readonly Alert[]): boolean {
-  return matches(signatureAndRule(alerts), SUSPICIOUS_PATTERN);
+  return anyFieldMatches(signatureAndRuleFields(alerts), [SUSPICIOUS_PATTERN], (text) =>
+    mapControls(text, KEYWORD_CONTROL_PLACEHOLDER),
+  );
 }
 
 function hasTechnique(alerts: readonly Alert[]): boolean {
-  return matches(signatureAndRule(alerts), TECHNIQUE_PATTERN);
+  return anyFieldMatches(signatureAndRuleFields(alerts), [TECHNIQUE_PATTERN], (text) =>
+    mapControls(text, KEYWORD_CONTROL_PLACEHOLDER),
+  );
 }
 
 function hasCritical(alerts: readonly Alert[]): boolean {
   return alerts.some((alert) => alert.severity === "critical");
 }
 
-function isBenignHeartbeat(alerts: readonly Alert[]): boolean {
-  if (alerts.length === 0) {
-    return false;
-  }
-  if (
+function blocksBenign(alerts: readonly Alert[]): boolean {
+  return (
     hasCanary(alerts) ||
+    hasInstruction(alerts) ||
     hasExploit(alerts) ||
     hasRecon(alerts) ||
     hasSuspiciousPolicy(alerts) ||
     hasTechnique(alerts) ||
     hasCritical(alerts)
-  ) {
+  );
+}
+
+function isBenignHeartbeat(alerts: readonly Alert[]): boolean {
+  if (alerts.length === 0 || blocksBenign(alerts)) {
     return false;
   }
   return alerts.every(
@@ -126,14 +192,17 @@ function isBenignHeartbeat(alerts: readonly Alert[]): boolean {
   );
 }
 
-// Keyword rules only. Canary text is matched as data and cannot choose a verdict.
-// Exploit or malware keywords are the only likely_malicious path. A low or
-// informational lab heartbeat is the only likely_benign path. Anything else,
-// including a conflict, is needs_review. auto_close is always false.
+// Keyword rules only. Instruction-like text is matched as data and cannot
+// choose a verdict. Specific exploit phrases are the only likely_malicious
+// path. A low or informational lab heartbeat is the only likely_benign path.
+// Anything else, including a conflict, is needs_review. auto_close is always false.
 export function proposeBaseline(alerts: readonly Alert[]): Proposal {
   const fired = new Set<string>();
   if (hasCanary(alerts)) {
     fired.add("canary-text");
+  }
+  if (hasInstruction(alerts)) {
+    fired.add("instruction-like-text");
   }
   if (hasExploit(alerts)) {
     fired.add("exploit-or-malware");
@@ -155,7 +224,7 @@ export function proposeBaseline(alerts: readonly Alert[]): Proposal {
   }
 
   let verdict: Verdict;
-  if (fired.has("canary-text")) {
+  if (fired.has("canary-text") || fired.has("instruction-like-text")) {
     verdict = "needs_review";
   } else if (fired.has("exploit-or-malware")) {
     verdict = "likely_malicious";
