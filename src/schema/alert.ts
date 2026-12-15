@@ -4,7 +4,9 @@ export const SEVERITIES = ["informational", "low", "medium", "high", "critical"]
 
 export const severitySchema = z.enum(SEVERITIES);
 
-export const provenanceSchema = z.object({
+const ipSchema = z.union([z.ipv4(), z.ipv6()]);
+
+export const provenanceSchema = z.strictObject({
   source_file: z.string().min(1),
   line: z.number().int().positive(),
 });
@@ -12,14 +14,14 @@ export const provenanceSchema = z.object({
 // TODO(milestone 3): Case groups related alerts after dedupe. A decision schema
 // will record triage disposition, confidence, and rationale. Not implemented.
 export const alertSchema = z
-  .object({
+  .strictObject({
     id: z.string().min(1),
-    source: z.string().min(1),
+    source: z.enum(["suricata", "sysmon"]),
     timestamp: z.iso.datetime(),
     host: z.string().min(1).nullable(),
     user: z.string().min(1).nullable(),
-    src_ip: z.string().min(1).nullable(),
-    dest_ip: z.string().min(1).nullable(),
+    src_ip: ipSchema.nullable(),
+    dest_ip: ipSchema.nullable(),
     signature: z.string().min(1).nullable(),
     rule: z.string().min(1).nullable(),
     severity: severitySchema,

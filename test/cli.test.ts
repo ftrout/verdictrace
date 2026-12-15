@@ -148,6 +148,49 @@ describe("normalize CLI", () => {
     expect(extra.stdout()).toBe("");
   });
 
+  it("does not write control characters to stderr for a malicious severity", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "verdictrace-cli-"));
+    try {
+      const filePath = join(directory, "severity.jsonl");
+      const severity = `\u0001\u001b\u001f\n\u007f\u0080\u009f${"A".repeat(90)}`;
+      await writeFile(
+        filePath,
+        `${JSON.stringify({
+          id: "bad-severity",
+          sourcetype: "suricata",
+          timestamp: "2024-06-01T00:00:00.000Z",
+          alert: { signature: "SYNTHETIC ET INFO Lab Heartbeat", severity },
+        })}\n`,
+      );
+
+      const captured = capture();
+      const code = await runCli(["normalize", filePath], captured.io);
+      const stderr = captured.stderr();
+      const bytes = Buffer.from(stderr, "utf8");
+      const echoed = /^line 1: unrecognized severity: (.*)\n$/.exec(stderr)?.[1] ?? "";
+
+      expect(code).toBe(0);
+      expect(captured.stdout()).toBe("summary normalized=0 rejected=1\n");
+      expect(echoed).toContain("\\u001b");
+      expect(echoed).toContain("\\u000a");
+      expect(echoed).toContain("\\u007f");
+      expect(echoed).toContain("\\u0080");
+      expect(echoed).toContain("\\u009f");
+      expect(echoed.endsWith("...")).toBe(true);
+      expect(echoed.length).toBeLessThanOrEqual(80);
+      expect(bytes.filter((byte) => byte === 0x0a)).toHaveLength(1);
+      for (const byte of bytes) {
+        if (byte === 0x0a) {
+          continue;
+        }
+        expect(byte).toBeGreaterThanOrEqual(0x20);
+        expect(byte >= 0x7f && byte <= 0x9f).toBe(false);
+      }
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   it("prints usage and returns 0 for help", async () => {
     const captured = capture();
     expect(await runCli(["--help"], captured.io)).toBe(0);

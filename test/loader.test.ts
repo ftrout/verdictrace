@@ -178,6 +178,45 @@ describe("loader", () => {
     ]);
   });
 
+  it("rejects impossible calendar dates instead of rolling them over", () => {
+    const provenance = { source_file: "inline.jsonl", line: 1 };
+    const record = {
+      sourcetype: "suricata",
+      alert: { signature: "SYNTHETIC ET INFO Lab Heartbeat", severity: 1 },
+    };
+
+    for (const timestamp of [
+      "2024-02-31T00:00:00Z",
+      "2024-02-31T00:00:00+05:30",
+      "2023-02-29T00:00:00Z",
+      "2024-13-01T00:00:00Z",
+      "2024-06-01T25:00:00Z",
+    ]) {
+      expect(normalizeRawRecord({ ...record, timestamp }, provenance)).toEqual({
+        ok: false,
+        message: "timestamp is not a real calendar date",
+      });
+    }
+
+    const leapDay = normalizeRawRecord(
+      { ...record, timestamp: "2024-02-29T00:00:00Z" },
+      provenance,
+    );
+    expect(leapDay.ok).toBe(true);
+    if (leapDay.ok) {
+      expect(leapDay.alert.timestamp).toBe("2024-02-29T00:00:00.000Z");
+    }
+
+    const shifted = normalizeRawRecord(
+      { ...record, timestamp: "2024-02-29T12:00:00+05:30" },
+      provenance,
+    );
+    expect(shifted.ok).toBe(true);
+    if (shifted.ok) {
+      expect(shifted.alert.timestamp).toBe("2024-02-29T06:30:00.000Z");
+    }
+  });
+
   it("rejects a bad IP, an unknown severity, and an unknown source", () => {
     const provenance = { source_file: "inline.jsonl", line: 1 };
     expect(

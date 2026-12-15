@@ -22,6 +22,24 @@ export type NormalizeResult = { ok: true; alert: Alert } | { ok: false; message:
 
 const ipSchema = z.union([z.ipv4(), z.ipv6()]);
 
+const ISO_TIMESTAMP =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2})$/;
+
+const RAW_ECHO_LIMIT = 80;
+
+type TimestampFields = {
+  year: number;
+  month: number;
+  day: number;
+  hour: number;
+  minute: number;
+  second: number;
+  millis: number;
+  offsetMinutes: number;
+};
+
+type TimestampParse = { ok: true; value: string } | { ok: false; message: string };
+
 const TIMESTAMP_PATHS = ["timestamp", "_time", "UtcTime", "TimeCreated"] as const;
 const HOST_PATHS = ["host", "Computer", "hostname"] as const;
 const USER_PATHS = ["user", "User", "user_name", "UserName"] as const;
@@ -168,33 +186,137 @@ function inferSource(record: Record<string, unknown>): string | null {
   return null;
 }
 
-function toIsoTimestamp(value: unknown): string | null {
+function isControlCode(code: number): boolean {
+  return code <= 0x1f || (code >= 0x7f && code <= 0x9f);
+}
+
+export function escapeControlChars(value: string): string {
+  let escaped = "";
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (isControlCode(code)) {
+      escaped += `\\u${code.toString(16).padStart(4, "0")}`;
+    } else {
+      escaped += value.charAt(index);
+    }
+  }
+  return escaped;
+}
+
+function formatEchoedRaw(value: string): string {
+  const escaped = escapeControlChars(value);
+  if (escaped.length <= RAW_ECHO_LIMIT) {
+    return escaped;
+  }
+  return `${escaped.slice(0, RAW_ECHO_LIMIT - 3)}...`;
+}
+
+function fractionalMillis(fraction: string | undefined): number {
+  if (fraction === undefined) {
+    return 0;
+  }
+  return Number(fraction.slice(0, 3).padEnd(3, "0"));
+}
+
+function offsetMinutes(zone: string): number | null {
+  if (zone === "Z") {
+    return 0;
+  }
+  const match = /^([+-])(\d{2}):?(\d{2})$/.exec(zone);
+  const sign = match?.[1];
+  const hoursText = match?.[2];
+  const minutesText = match?.[3];
+  if (sign === undefined || hoursText === undefined || minutesText === undefined) {
+    return null;
+  }
+  const magnitude = Number(hoursText) * 60 + Number(minutesText);
+  return sign === "-" ? -magnitude : magnitude;
+}
+
+function readTimestampFields(match: RegExpExecArray): TimestampFields | null {
+  const year = match[1];
+  const month = match[2];
+  const day = match[3];
+  const hour = match[4];
+  const minute = match[5];
+  const second = match[6];
+  const zone = match[8];
+  if (
+    year === undefined ||
+    month === undefined ||
+    day === undefined ||
+    hour === undefined ||
+    minute === undefined ||
+    second === undefined ||
+    zone === undefined
+  ) {
+    return null;
+  }
+
+  const offset = offsetMinutes(zone);
+  if (offset === null) {
+    return null;
+  }
+
+  return {
+    year: Number(year),
+    month: Number(month),
+    day: Number(day),
+    hour: Number(hour),
+    minute: Number(minute),
+    second: Number(second),
+    millis: fractionalMillis(match[7]),
+    offsetMinutes: offset,
+  };
+}
+
+function timestampFieldsMatch(date: Date, fields: TimestampFields): boolean {
+  const wall = new Date(date.getTime() + fields.offsetMinutes * 60_000);
+  return (
+    wall.getUTCFullYear() === fields.year &&
+    wall.getUTCMonth() + 1 === fields.month &&
+    wall.getUTCDate() === fields.day &&
+    wall.getUTCHours() === fields.hour &&
+    wall.getUTCMinutes() === fields.minute &&
+    wall.getUTCSeconds() === fields.second &&
+    wall.getUTCMilliseconds() === fields.millis
+  );
+}
+
+function parseTimestamp(value: unknown): TimestampParse {
   if (typeof value === "number" && Number.isFinite(value)) {
     const millis = Math.abs(value) >= 1e12 ? value : value * 1000;
     const date = new Date(millis);
     if (Number.isNaN(date.getTime())) {
-      return null;
+      return { ok: false, message: "timestamp is not a valid ISO-8601 datetime" };
     }
-    return date.toISOString();
+    return { ok: true, value: date.toISOString() };
   }
 
   if (typeof value !== "string") {
-    return null;
+    return { ok: false, message: "timestamp is not a valid ISO-8601 datetime" };
   }
 
   const original = value.trim();
-  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})$/.test(original)) {
-    return null;
+  const match = ISO_TIMESTAMP.exec(original);
+  if (match === null) {
+    return { ok: false, message: "timestamp is not a valid ISO-8601 datetime" };
+  }
+
+  const fields = readTimestampFields(match);
+  if (fields === null) {
+    return { ok: false, message: "timestamp is not a valid ISO-8601 datetime" };
   }
 
   const normalized = original
     .replace(/\.(\d{3})\d+/, ".$1")
     .replace(/([+-]\d{2})(\d{2})$/, "$1:$2");
   const date = new Date(normalized);
-  if (Number.isNaN(date.getTime())) {
-    return null;
+  // Date.parse accepts impossible dates such as 2024-02-31 and rolls them forward.
+  if (Number.isNaN(date.getTime()) || !timestampFieldsMatch(date, fields)) {
+    return { ok: false, message: "timestamp is not a real calendar date" };
   }
-  return date.toISOString();
+  return { ok: true, value: date.toISOString() };
 }
 
 function suricataSeverity(value: number): Severity | undefined {
@@ -259,7 +381,7 @@ function mapSeverity(
     if (isSeverity(named)) {
       return { ok: true, value: named };
     }
-    return { ok: false, message: `unrecognized severity: ${raw.trim()}` };
+    return { ok: false, message: `unrecognized severity: ${formatEchoedRaw(raw.trim())}` };
   }
 
   const numeric = parseInteger(raw);
@@ -312,12 +434,14 @@ function buildId(
 }
 
 function zodMessage(error: z.ZodError): string {
-  return error.issues
-    .map((issue) => {
-      const path = issue.path.join(".");
-      return path.length > 0 ? `${path}: ${issue.message}` : issue.message;
-    })
-    .join("; ");
+  return escapeControlChars(
+    error.issues
+      .map((issue) => {
+        const path = issue.path.join(".");
+        return path.length > 0 ? `${path}: ${issue.message}` : issue.message;
+      })
+      .join("; "),
+  );
 }
 
 export function normalizeRawRecord(value: unknown, provenance: Provenance): NormalizeResult {
@@ -335,9 +459,9 @@ export function normalizeRawRecord(value: unknown, provenance: Provenance): Norm
   if (timestampValue === undefined || timestampValue === null) {
     return { ok: false, message: "missing timestamp" };
   }
-  const timestamp = toIsoTimestamp(timestampValue);
-  if (timestamp === null) {
-    return { ok: false, message: "timestamp is not a valid ISO-8601 datetime" };
+  const timestamp = parseTimestamp(timestampValue);
+  if (!timestamp.ok) {
+    return timestamp;
   }
 
   const host = readTrimmedText(record, HOST_PATHS, "host");
@@ -376,7 +500,7 @@ export function normalizeRawRecord(value: unknown, provenance: Provenance): Norm
   const parsed = alertSchema.safeParse({
     id: buildId(record, source, provenance.line, signature.value, rule.value),
     source,
-    timestamp,
+    timestamp: timestamp.value,
     host: host.value,
     user: user.value,
     src_ip: srcIp.value,

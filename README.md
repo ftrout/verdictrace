@@ -50,7 +50,7 @@ Records that fail validation are written to stderr with a line number and are sk
 
 Each alert has `id`, `source` (`suricata` or `sysmon`), an ISO-8601 `timestamp`, `host`, `user`, `src_ip`, `dest_ip`, `signature`, `rule`, `severity`, a `raw` map of the original record, and `provenance` (`source_file` and 1-based `line`). Suricata rows fill `signature`. Sysmon rows fill `rule`. At least one of those two is required. Severity is `informational`, `low`, `medium`, `high`, or `critical`.
 
-Suricata's numeric scale maps as 1 high, 2 medium, 3 low, 4 informational. Sysmon's Windows `Level` maps as 1 critical, 2 high, 3 medium, 4 and 5 informational. Named severities are kept. A Splunk blank sentinel (`-`) becomes an empty host, user, or IP. The original record is kept on `raw`, including any text in its fields.
+Suricata's numeric scale maps as 1 high, 2 medium, 3 low, 4 informational. Sysmon's Windows `Level` maps as 1 critical, 2 high, 3 medium, 4 and 5 informational. Named severities are kept. A Splunk blank sentinel (`-`) becomes a null host, user, or IP. The original record is kept on `raw`, including any text in its fields.
 
 ## Data
 
