@@ -72,12 +72,15 @@ export function loadJsonl(text: string, sourceFile: string): LoadBatch {
   return { alerts, rejected };
 }
 
-export async function loadJsonlFile(filePath: string): Promise<LoadBatch> {
-  let text: string;
+export async function readUtf8File(filePath: string): Promise<string> {
   try {
-    text = await readFile(filePath, "utf8");
+    return await readFile(filePath, "utf8");
   } catch (error) {
     throw new LoaderIoError(filePath, nodeErrorCode(error));
   }
+}
+
+export async function loadJsonlFile(filePath: string): Promise<LoadBatch> {
+  const text = await readUtf8File(filePath);
   return loadJsonl(text, filePath);
 }

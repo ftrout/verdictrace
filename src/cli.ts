@@ -1,5 +1,14 @@
-import { LoaderIoError, loadJsonlFile } from "./load/jsonl.js";
+import { proposeBaseline } from "./baseline/rules.js";
+import { formatScoreReport, loadLabels, scoreProposals } from "./baseline/score.js";
+import {
+  DEFAULT_WINDOW_MINUTES,
+  formatGroupSummary,
+  groupAlerts,
+  type BuiltCase,
+} from "./group/cases.js";
+import { LoaderIoError, loadJsonlFile, readUtf8File } from "./load/jsonl.js";
 import { escapeControlChars, type LoadBatch } from "./load/normalize.js";
+import { stableStringify } from "./stable-json.js";
 
 export type CliIo = {
   stdout: (chunk: string) => void;
@@ -7,37 +16,213 @@ export type CliIo = {
 };
 
 const USAGE = [
-  "Usage: verdictrace normalize <file>",
+  "Usage: verdictrace <command> [options]",
   "",
-  "Normalize Suricata and Sysmon JSON lines into alerts.",
-  "Writes one JSON object per alert to stdout, then a summary count.",
-  "Rejected records are written to stderr and do not stop the batch.",
+  "Commands:",
+  "  normalize <file>",
+  "  group <file> [--window <minutes>] [--baseline]",
+  "  score <file> --labels <file> [--window <minutes>]",
+  "",
+  "normalize writes one JSON alert per line, then a summary count.",
+  "group writes one JSON case per line, then alerts in, cases out, and the reduction.",
+  "score compares baseline verdicts with a labels file and prints a confusion count.",
+  "Rejected alert records are written to stderr and do not stop normalize or group.",
+  "A labels file that cannot be parsed exits 1 without a score.",
+  "Exit code 0 means the input files were read. Exit code 1 means a file could not be read.",
+  "Exit code 2 means the command line was not understood.",
   "",
 ].join("\n");
 
-export async function runCli(argv: readonly string[], io: CliIo): Promise<number> {
+type ParsedArgs =
+  | { kind: "help" }
+  | { kind: "usage" }
+  | { kind: "normalize"; filePath: string }
+  | { kind: "group"; baseline: boolean; filePath: string; windowMinutes: number }
+  | { kind: "score"; filePath: string; labelsPath: string; windowMinutes: number };
+
+function parseWindowMinutes(text: string): number | null {
+  if (!/^[1-9][0-9]{0,8}$/.test(text)) {
+    return null;
+  }
+  const value = Number(text);
+  if (!Number.isSafeInteger(value)) {
+    return null;
+  }
+  return value;
+}
+
+function parseGroup(args: readonly string[]): ParsedArgs {
+  let filePath: string | undefined;
+  let windowMinutes = DEFAULT_WINDOW_MINUTES;
+  let baseline = false;
+  let sawWindow = false;
+  let sawBaseline = false;
+
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index];
+    if (arg === undefined || arg.length === 0) {
+      return { kind: "usage" };
+    }
+    if (arg === "--baseline") {
+      if (sawBaseline) {
+        return { kind: "usage" };
+      }
+      sawBaseline = true;
+      baseline = true;
+      continue;
+    }
+    if (arg.startsWith("--baseline=")) {
+      return { kind: "usage" };
+    }
+    if (arg === "--window" || arg.startsWith("--window=")) {
+      if (sawWindow) {
+        return { kind: "usage" };
+      }
+      sawWindow = true;
+      const inline = arg.startsWith("--window=") ? arg.slice("--window=".length) : undefined;
+      const text = inline ?? args[index + 1];
+      if (inline === undefined) {
+        index += 1;
+      }
+      if (text === undefined || text.length === 0 || text.startsWith("-")) {
+        return { kind: "usage" };
+      }
+      const parsed = parseWindowMinutes(text);
+      if (parsed === null) {
+        return { kind: "usage" };
+      }
+      windowMinutes = parsed;
+      continue;
+    }
+    if (arg.startsWith("-")) {
+      return { kind: "usage" };
+    }
+    if (filePath !== undefined) {
+      return { kind: "usage" };
+    }
+    filePath = arg;
+  }
+
+  if (filePath === undefined) {
+    return { kind: "usage" };
+  }
+  return { kind: "group", baseline, filePath, windowMinutes };
+}
+
+function parseScore(args: readonly string[]): ParsedArgs {
+  let filePath: string | undefined;
+  let labelsPath: string | undefined;
+  let windowMinutes = DEFAULT_WINDOW_MINUTES;
+  let sawWindow = false;
+  let sawLabels = false;
+
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index];
+    if (arg === undefined || arg.length === 0) {
+      return { kind: "usage" };
+    }
+    if (arg === "--labels" || arg.startsWith("--labels=")) {
+      if (sawLabels) {
+        return { kind: "usage" };
+      }
+      sawLabels = true;
+      const inline = arg.startsWith("--labels=") ? arg.slice("--labels=".length) : undefined;
+      const text = inline ?? args[index + 1];
+      if (inline === undefined) {
+        index += 1;
+      }
+      if (text === undefined || text.length === 0 || text.startsWith("-")) {
+        return { kind: "usage" };
+      }
+      labelsPath = text;
+      continue;
+    }
+    if (arg === "--window" || arg.startsWith("--window=")) {
+      if (sawWindow) {
+        return { kind: "usage" };
+      }
+      sawWindow = true;
+      const inline = arg.startsWith("--window=") ? arg.slice("--window=".length) : undefined;
+      const text = inline ?? args[index + 1];
+      if (inline === undefined) {
+        index += 1;
+      }
+      if (text === undefined || text.length === 0 || text.startsWith("-")) {
+        return { kind: "usage" };
+      }
+      const parsed = parseWindowMinutes(text);
+      if (parsed === null) {
+        return { kind: "usage" };
+      }
+      windowMinutes = parsed;
+      continue;
+    }
+    if (arg.startsWith("-")) {
+      return { kind: "usage" };
+    }
+    if (filePath !== undefined) {
+      return { kind: "usage" };
+    }
+    filePath = arg;
+  }
+
+  if (filePath === undefined || labelsPath === undefined) {
+    return { kind: "usage" };
+  }
+  return { kind: "score", filePath, labelsPath, windowMinutes };
+}
+
+function parseArgs(argv: readonly string[]): ParsedArgs {
+  if (argv.length === 1 && (argv[0] === "-h" || argv[0] === "--help")) {
+    return { kind: "help" };
+  }
   const command = argv[0];
-  if (command === "-h" || command === "--help") {
-    io.stdout(USAGE);
-    return 0;
+  if (command === "normalize") {
+    if (argv.length !== 2) {
+      return { kind: "usage" };
+    }
+    const filePath = argv[1];
+    if (filePath === undefined || filePath.length === 0) {
+      return { kind: "usage" };
+    }
+    return { kind: "normalize", filePath };
   }
-  if (command !== "normalize" || argv.length !== 2) {
-    io.stderr(USAGE);
-    return 2;
+  if (command === "group") {
+    return parseGroup(argv.slice(1));
   }
+  if (command === "score") {
+    return parseScore(argv.slice(1));
+  }
+  return { kind: "usage" };
+}
 
-  const filePath = argv[1];
-  if (filePath === undefined || filePath.length === 0) {
-    io.stderr(USAGE);
-    return 2;
-  }
+function writeLoaderError(io: CliIo, error: LoaderIoError): void {
+  io.stderr(`${escapeControlChars(error.message)}\n`);
+}
 
+function writeRejections(io: CliIo, batch: LoadBatch): void {
+  for (const rejected of batch.rejected) {
+    io.stderr(`${escapeControlChars(rejected.message)}\n`);
+  }
+}
+
+function serializeCase(item: BuiltCase, baseline: boolean): string {
+  if (!baseline) {
+    return stableStringify(item.view);
+  }
+  return stableStringify({
+    ...item.view,
+    proposal: proposeBaseline(item.alerts),
+  });
+}
+
+async function runNormalize(filePath: string, io: CliIo): Promise<number> {
   let batch: LoadBatch;
   try {
     batch = await loadJsonlFile(filePath);
   } catch (error) {
     if (error instanceof LoaderIoError) {
-      io.stderr(`${error.message}\n`);
+      writeLoaderError(io, error);
       return 1;
     }
     throw error;
@@ -47,8 +232,94 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
     io.stdout(`${JSON.stringify(alert)}\n`);
   }
   io.stdout(`summary normalized=${batch.alerts.length} rejected=${batch.rejected.length}\n`);
-  for (const rejected of batch.rejected) {
-    io.stderr(`${escapeControlChars(rejected.message)}\n`);
-  }
+  writeRejections(io, batch);
   return 0;
+}
+
+async function runGroup(
+  filePath: string,
+  windowMinutes: number,
+  baseline: boolean,
+  io: CliIo,
+): Promise<number> {
+  let batch: LoadBatch;
+  try {
+    batch = await loadJsonlFile(filePath);
+  } catch (error) {
+    if (error instanceof LoaderIoError) {
+      writeLoaderError(io, error);
+      return 1;
+    }
+    throw error;
+  }
+
+  const cases = groupAlerts(batch.alerts, { windowMinutes });
+  for (const item of cases) {
+    io.stdout(`${serializeCase(item, baseline)}\n`);
+  }
+  io.stdout(`${formatGroupSummary(batch.alerts.length, cases.length, batch.rejected.length)}\n`);
+  writeRejections(io, batch);
+  return 0;
+}
+
+async function runScore(
+  filePath: string,
+  labelsPath: string,
+  windowMinutes: number,
+  io: CliIo,
+): Promise<number> {
+  let batch: LoadBatch;
+  let labelsText: string;
+  try {
+    batch = await loadJsonlFile(filePath);
+    labelsText = await readUtf8File(labelsPath);
+  } catch (error) {
+    if (error instanceof LoaderIoError) {
+      writeLoaderError(io, error);
+      return 1;
+    }
+    throw error;
+  }
+
+  const loaded = loadLabels(labelsText);
+  if (!loaded.ok) {
+    for (const message of loaded.messages) {
+      io.stderr(`${escapeControlChars(message)}\n`);
+    }
+    return 1;
+  }
+
+  const cases = groupAlerts(batch.alerts, { windowMinutes });
+  const report = scoreProposals(
+    cases.map((item) => ({
+      key: item.view.key,
+      verdict: proposeBaseline(item.alerts).verdict,
+    })),
+    loaded.labels,
+    batch.rejected.length,
+  );
+  for (const line of formatScoreReport(report)) {
+    io.stdout(`${line}\n`);
+  }
+  writeRejections(io, batch);
+  return 0;
+}
+
+export async function runCli(argv: readonly string[], io: CliIo): Promise<number> {
+  const parsed = parseArgs(argv);
+  if (parsed.kind === "help") {
+    io.stdout(USAGE);
+    return 0;
+  }
+  if (parsed.kind === "usage") {
+    io.stderr(USAGE);
+    return 2;
+  }
+  if (parsed.kind === "normalize") {
+    return runNormalize(parsed.filePath, io);
+  }
+  if (parsed.kind === "group") {
+    return runGroup(parsed.filePath, parsed.windowMinutes, parsed.baseline, io);
+  }
+  return runScore(parsed.filePath, parsed.labelsPath, parsed.windowMinutes, io);
 }

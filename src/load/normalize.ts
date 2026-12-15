@@ -186,15 +186,30 @@ function inferSource(record: Record<string, unknown>): string | null {
   return null;
 }
 
-function isControlCode(code: number): boolean {
-  return code <= 0x1f || (code >= 0x7f && code <= 0x9f);
+function isEscapedCode(code: number): boolean {
+  if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) {
+    return true;
+  }
+  // Line and paragraph separators break log lines the way C0 newlines do.
+  if (code === 0x2028 || code === 0x2029) {
+    return true;
+  }
+  // Bidi overrides and isolates can reorder or hide the echoed text.
+  if ((code >= 0x202a && code <= 0x202e) || (code >= 0x2066 && code <= 0x2069)) {
+    return true;
+  }
+  // Zero-width characters, including LRM, RLM, and the BOM.
+  if ((code >= 0x200b && code <= 0x200f) || code === 0xfeff) {
+    return true;
+  }
+  return false;
 }
 
 export function escapeControlChars(value: string): string {
   let escaped = "";
   for (let index = 0; index < value.length; index += 1) {
     const code = value.charCodeAt(index);
-    if (isControlCode(code)) {
+    if (isEscapedCode(code)) {
       escaped += `\\u${code.toString(16).padStart(4, "0")}`;
     } else {
       escaped += value.charAt(index);
@@ -203,12 +218,17 @@ export function escapeControlChars(value: string): string {
   return escaped;
 }
 
+const TRAILING_PARTIAL_ESCAPE = /\\u?[0-9a-fA-F]{0,3}$/;
+
 function formatEchoedRaw(value: string): string {
   const escaped = escapeControlChars(value);
   if (escaped.length <= RAW_ECHO_LIMIT) {
     return escaped;
   }
-  return `${escaped.slice(0, RAW_ECHO_LIMIT - 3)}...`;
+  // The cap is applied after escaping, so the cut can land inside `\uXXXX`.
+  // Drop that incomplete sequence and keep any escape that already has four hex digits.
+  const trimmed = escaped.slice(0, RAW_ECHO_LIMIT - 3).replace(TRAILING_PARTIAL_ESCAPE, "");
+  return `${trimmed}...`;
 }
 
 function fractionalMillis(fraction: string | undefined): number {
