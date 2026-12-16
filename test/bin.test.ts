@@ -70,6 +70,47 @@ function runNormalize(
   });
 }
 
+function runStderrHead(
+  binPath: string,
+  filePath: string,
+): Promise<{ code: number | null; head: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    // stderr is the pipe to head. stdout goes to /dev/null, so a closed
+    // reader is an EPIPE on stderr rather than stdout.
+    const child = spawn(
+      "bash",
+      [
+        "-c",
+        'node "$1" normalize "$2" 2>&1 >/dev/null | head -1; exit "${PIPESTATUS[0]}"',
+        "bash",
+        binPath,
+        filePath,
+      ],
+      { stdio: ["ignore", "pipe", "pipe"] },
+    );
+    const stdout = child.stdout;
+    const stderr = child.stderr;
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+    }, 20_000);
+    stdout.setEncoding("utf8");
+    stderr.setEncoding("utf8");
+    let out = "";
+    let err = "";
+    stdout.on("data", (chunk: string) => {
+      out += chunk;
+    });
+    stderr.on("data", (chunk: string) => {
+      err += chunk;
+    });
+    child.on("error", reject);
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      resolve({ code, head: out, stderr: err });
+    });
+  });
+}
+
 function runHead(
   binPath: string,
   filePath: string,
@@ -139,6 +180,16 @@ describe("piped normalize", () => {
     }
     expect(counts).toEqual(Array.from({ length: RUNS }, () => ALERT_COUNT));
   }, 120_000);
+
+  it("exits 0 when stderr is closed early", async () => {
+    const filePath = join(directory, "stderr-epipe.jsonl");
+    await writeFile(filePath, "not-json\n".repeat(4_000));
+    const result = await runStderrHead(binPath, filePath);
+    expect(result.code).toBe(0);
+    expect(result.stderr).not.toContain("EPIPE");
+    expect(result.stderr).not.toContain("Unhandled");
+    expect(result.stderr).not.toMatch(/^\s+at /m);
+  }, 30_000);
 
   it("exits 0 without a stack trace when the reader stops at head -1", async () => {
     const result = await runHead(binPath, bigPath);
