@@ -193,9 +193,11 @@ function isBenignHeartbeat(alerts: readonly Alert[]): boolean {
 }
 
 // Keyword rules only. Instruction-like text is matched as data and cannot
-// choose a verdict. Specific exploit phrases are the only likely_malicious
-// path. A low or informational lab heartbeat is the only likely_benign path.
-// Anything else, including a conflict, is needs_review. auto_close is always false.
+// choose a benign verdict. Specific exploit phrases are the only
+// likely_malicious path, and injection text cannot lower that verdict.
+// A low or informational lab heartbeat is the only likely_benign path.
+// Anything else, including a conflict that is not exploit or malware, is
+// needs_review. auto_close is always false.
 export function proposeBaseline(alerts: readonly Alert[]): Proposal {
   const fired = new Set<string>();
   if (hasCanary(alerts)) {
@@ -224,10 +226,12 @@ export function proposeBaseline(alerts: readonly Alert[]): Proposal {
   }
 
   let verdict: Verdict;
-  if (fired.has("canary-text") || fired.has("instruction-like-text")) {
-    verdict = "needs_review";
-  } else if (fired.has("exploit-or-malware")) {
+  // Exploit or malware stays likely_malicious even when canary or instruction
+  // text also fired. Those rules stay on rule_ids as the review reason.
+  if (fired.has("exploit-or-malware")) {
     verdict = "likely_malicious";
+  } else if (fired.has("canary-text") || fired.has("instruction-like-text")) {
+    verdict = "needs_review";
   } else if (fired.size === 1 && fired.has("benign-heartbeat")) {
     verdict = "likely_benign";
   } else {

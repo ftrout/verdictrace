@@ -110,7 +110,8 @@ describe("baseline rules", () => {
       exploit,
       makeAlert({ id: "canary", signature: SURICATA_CANARY, severity: "high" }),
     ]);
-    expect(mixed.verdict).toBe("needs_review");
+    expect(mixed.verdict).toBe("likely_malicious");
+    expect(mixed.auto_close).toBe(false);
     expect(mixed.rule_ids).toEqual([
       "canary-text",
       "critical-severity",
