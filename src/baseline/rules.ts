@@ -43,7 +43,7 @@ const EXPLOIT_PATTERN = /\b(?:overflow|trojan|et\s+exploit|et\s+malware)\b/i;
 const RECON_PATTERN = /\b(?:scan|sweep|scanner)\b/i;
 const SUSPICIOUS_PATTERN = /\b(?:beacon|tunnel|proxy)\b/i;
 const TECHNIQUE_PATTERN = /\b(?:T1021|T1059|T1071)\b/;
-const HEARTBEAT_PATTERN = /lab heartbeat/i;
+const HEARTBEAT_PATTERN = /\blab heartbeat\b/i;
 
 const KEYWORD_CONTROL_PLACEHOLDER = "x";
 
@@ -222,10 +222,16 @@ function anyFieldMatches(
   return false;
 }
 
+function stripUrlUserinfo(text: string): string {
+  return text.replace(/([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^\s/@]*:[^\s/@]*@/g, "$1");
+}
+
 function instructionCorpus(alerts: readonly Alert[]): string {
-  return observedFields(alerts)
-    .map((field) => canonicalize(field, " "))
-    .join(" ");
+  return stripUrlUserinfo(
+    observedFields(alerts)
+      .map((field) => canonicalize(field, " "))
+      .join(" "),
+  );
 }
 
 function corpusMatches(text: string, patterns: readonly RegExp[]): boolean {
