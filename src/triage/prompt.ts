@@ -5,6 +5,7 @@ import { toJSONSchema } from "zod";
 import type { BuiltCase } from "../group/cases.js";
 import type { Alert } from "../schema/alert.js";
 import { decisionSchema } from "../schema/decision.js";
+import { isRecord } from "../shared.js";
 import { stableStringify } from "../stable-json.js";
 import { MAX_OUTPUT_TOKENS, TRIAGE_MODEL_ID } from "./config.js";
 import { redactValue } from "./redact.js";
@@ -51,10 +52,6 @@ export function decisionJsonSchema(): Record<string, unknown> {
   }
   cachedSchema = generated as Record<string, unknown>;
   return cachedSchema;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function alertPayload(alert: Alert): Record<string, unknown> {

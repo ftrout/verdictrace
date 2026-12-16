@@ -1,4 +1,4 @@
-import { normalizeRawRecord, type LoadBatch } from "./normalize.js";
+import { normalizeOwnedRecord, type LoadBatch } from "./normalize.js";
 
 export type GenerateOptions = {
   count: number;
@@ -107,7 +107,8 @@ export function loadGeneratedAlerts(options: GenerateOptions): LoadBatch {
 
   for (let index = 0; index < records.length; index += 1) {
     const line = index + 1;
-    const result = normalizeRawRecord(records[index], { source_file: "synthetic", line });
+    // These records were built above and are not shared.
+    const result = normalizeOwnedRecord(records[index], { source_file: "synthetic", line });
     if (result.ok) {
       alerts.push(result.alert);
       continue;

@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 
-import { caseKeyFromRequest, type ResponsesRequest } from "./prompt.js";
+import { isRecord, jsonlRows } from "../shared.js";
 import type { Transport } from "./client.js";
 
 export class MockFileError extends Error {
@@ -15,19 +15,9 @@ export function defaultMockPath(): string {
   return fileURLToPath(new URL("../../fixtures/mocks/triage-v0.jsonl", import.meta.url));
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 export function parseMockText(text: string): Map<string, unknown> {
   const records = new Map<string, unknown>();
-  const body = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
-  const lines = body.split(/\r?\n/);
-  for (let index = 0; index < lines.length; index += 1) {
-    const line = lines[index] ?? "";
-    if (line.trim().length === 0) {
-      continue;
-    }
+  for (const { line } of jsonlRows(text)) {
     let parsed: unknown;
     try {
       parsed = JSON.parse(line) as unknown;
@@ -56,12 +46,8 @@ export async function loadMockFile(path: string): Promise<Map<string, unknown>> 
 }
 
 export function mockTransport(records: ReadonlyMap<string, unknown>): Transport {
-  return (body: ResponsesRequest) => {
-    const key = caseKeyFromRequest(body);
-    if (key === undefined) {
-      return Promise.reject(new Error("recorded mock is missing for this case"));
-    }
-    const recorded = records.get(key);
+  return (_body, init) => {
+    const recorded = records.get(init.caseKey);
     if (recorded === undefined) {
       return Promise.reject(new Error("recorded mock is missing for this case"));
     }

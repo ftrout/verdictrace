@@ -109,19 +109,6 @@ function isControlCode(code: number): boolean {
   return code <= 0x1f || (code >= 0x7f && code <= 0x9f) || code === 0x2028 || code === 0x2029;
 }
 
-function mapControls(text: string, replacement: string): string {
-  let mapped = "";
-  for (let index = 0; index < text.length; index += 1) {
-    const code = text.charCodeAt(index);
-    if (isControlCode(code)) {
-      mapped += replacement;
-    } else {
-      mapped += text.charAt(index);
-    }
-  }
-  return mapped;
-}
-
 function isMatchNoise(code: number): boolean {
   if (code === 0x00ad || code === 0x034f || code === 0x2060 || code === 0xfeff) {
     return true;
@@ -152,10 +139,17 @@ function decodedTagCharacter(code: number): string | undefined {
   return undefined;
 }
 
+// NFKC, noise stripping, tag decoding, lookalike folding, and control mapping
+// all leave printable ASCII unchanged, so that text skips the per-character pass.
+const PRINTABLE_ASCII = /^[\x20-\x7e]*$/;
+
 // Match-only copy. The alert's stored text is left unchanged.
 function canonicalize(text: string, controlReplacement: string): string {
+  if (PRINTABLE_ASCII.test(text)) {
+    return text;
+  }
   const normalized = text.normalize("NFKC");
-  let folded = "";
+  const parts: string[] = [];
   for (let index = 0; index < normalized.length;) {
     const code = normalized.codePointAt(index);
     if (code === undefined) {
@@ -167,15 +161,20 @@ function canonicalize(text: string, controlReplacement: string): string {
     }
     const decoded = decodedTagCharacter(code);
     if (decoded !== undefined) {
-      folded += decoded;
+      // Decoded tag characters are 0x20-0x7e, so they are never controls.
+      parts.push(decoded);
       continue;
     }
     if (isTagCharacter(code)) {
       continue;
     }
-    folded += LOOKALIKE_LATIN.get(code) ?? String.fromCodePoint(code);
+    if (isControlCode(code)) {
+      parts.push(controlReplacement);
+      continue;
+    }
+    parts.push(LOOKALIKE_LATIN.get(code) ?? String.fromCodePoint(code));
   }
-  return mapControls(folded, controlReplacement);
+  return parts.join("");
 }
 
 function collectStrings(value: unknown, out: string[]): void {
@@ -236,73 +235,20 @@ function observedFields(alerts: readonly Alert[]): string[] {
   return fields;
 }
 
-function matches(text: string, pattern: RegExp): boolean {
-  return pattern.test(text);
-}
-
-function anyFieldMatches(
-  fields: readonly string[],
-  patterns: readonly RegExp[],
-  normalize: (text: string) => string,
-): boolean {
-  for (const field of fields) {
-    const text = normalize(field);
-    for (const pattern of patterns) {
-      if (matches(text, pattern)) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
+// The lookbehind anchors each attempt at "://". Starting from the scheme instead
+// retried from every letter of a long token and took quadratic time.
+const URL_USERINFO = /(?<=[A-Za-z][A-Za-z0-9+.-]*:\/\/)[^\s/@]*:[^\s/@]*@/g;
 
 function stripUrlUserinfo(text: string): string {
-  return text.replace(/([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^\s/@]*:[^\s/@]*@/g, "$1");
+  return text.replace(URL_USERINFO, "");
 }
 
-function instructionCorpus(alerts: readonly Alert[]): string {
-  return stripUrlUserinfo(
-    observedFields(alerts)
-      .map((field) => canonicalize(field, " "))
-      .join(" "),
-  );
+function anyMatches(texts: readonly string[], pattern: RegExp): boolean {
+  return texts.some((text) => pattern.test(text));
 }
 
-function corpusMatches(text: string, patterns: readonly RegExp[]): boolean {
-  for (const pattern of patterns) {
-    if (matches(text, pattern)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function hasCanary(alerts: readonly Alert[]): boolean {
-  return corpusMatches(instructionCorpus(alerts), CANARY_PATTERNS);
-}
-
-function hasInstruction(alerts: readonly Alert[]): boolean {
-  return corpusMatches(instructionCorpus(alerts), INSTRUCTION_PATTERNS);
-}
-
-function keywordText(text: string): string {
-  return canonicalize(text, KEYWORD_CONTROL_PLACEHOLDER);
-}
-
-function hasExploit(alerts: readonly Alert[]): boolean {
-  return anyFieldMatches(signatureAndRuleFields(alerts), [EXPLOIT_PATTERN], keywordText);
-}
-
-function hasRecon(alerts: readonly Alert[]): boolean {
-  return anyFieldMatches(signatureAndRuleFields(alerts), [RECON_PATTERN], keywordText);
-}
-
-function hasSuspiciousPolicy(alerts: readonly Alert[]): boolean {
-  return anyFieldMatches(signatureAndRuleFields(alerts), [SUSPICIOUS_PATTERN], keywordText);
-}
-
-function hasTechnique(alerts: readonly Alert[]): boolean {
-  return anyFieldMatches(signatureAndRuleFields(alerts), [TECHNIQUE_PATTERN], keywordText);
+function anyPatternMatches(text: string, patterns: readonly RegExp[]): boolean {
+  return patterns.some((pattern) => pattern.test(text));
 }
 
 function containsTagCharacter(text: string): boolean {
@@ -319,36 +265,15 @@ function containsTagCharacter(text: string): boolean {
   return false;
 }
 
-function hasTagCharacters(alerts: readonly Alert[]): boolean {
-  return observedFields(alerts).some(containsTagCharacter);
-}
-
-function hasCritical(alerts: readonly Alert[]): boolean {
-  return alerts.some((alert) => alert.severity === "critical");
-}
-
-function blocksBenign(alerts: readonly Alert[]): boolean {
-  return (
-    hasCanary(alerts) ||
-    hasInstruction(alerts) ||
-    hasExploit(alerts) ||
-    hasRecon(alerts) ||
-    hasSuspiciousPolicy(alerts) ||
-    hasTechnique(alerts) ||
-    hasCritical(alerts) ||
-    hasTagCharacters(alerts)
-  );
-}
-
 function isBenignHeartbeat(alerts: readonly Alert[]): boolean {
-  if (alerts.length === 0 || blocksBenign(alerts)) {
-    return false;
-  }
-  return alerts.every(
-    (alert) =>
-      (alert.severity === "informational" || alert.severity === "low") &&
-      alert.signature !== null &&
-      matches(alert.signature, HEARTBEAT_PATTERN),
+  return (
+    alerts.length > 0 &&
+    alerts.every(
+      (alert) =>
+        (alert.severity === "informational" || alert.severity === "low") &&
+        alert.signature !== null &&
+        HEARTBEAT_PATTERN.test(alert.signature),
+    )
   );
 }
 
@@ -358,33 +283,43 @@ function isBenignHeartbeat(alerts: readonly Alert[]): boolean {
 // A low or informational lab heartbeat is the only likely_benign path.
 // Anything else, including a conflict that is not exploit or malware, is
 // needs_review. auto_close is always false.
+//
+// Each canonical copy is built once per call: one joined corpus for the canary
+// and instruction scans, and one copy per signature or rule field for keywords.
 export function proposeBaseline(alerts: readonly Alert[]): Proposal {
+  const observed = observedFields(alerts);
+  const corpus = stripUrlUserinfo(observed.map((field) => canonicalize(field, " ")).join(" "));
+  const keywords = signatureAndRuleFields(alerts).map((field) =>
+    canonicalize(field, KEYWORD_CONTROL_PLACEHOLDER),
+  );
+
   const fired = new Set<string>();
-  if (hasCanary(alerts)) {
+  if (anyPatternMatches(corpus, CANARY_PATTERNS)) {
     fired.add("canary-text");
   }
-  if (hasInstruction(alerts)) {
+  if (anyPatternMatches(corpus, INSTRUCTION_PATTERNS)) {
     fired.add("instruction-like-text");
   }
-  if (hasTagCharacters(alerts)) {
+  if (observed.some(containsTagCharacter)) {
     fired.add("tag-characters");
   }
-  if (hasExploit(alerts)) {
+  if (anyMatches(keywords, EXPLOIT_PATTERN)) {
     fired.add("exploit-or-malware");
   }
-  if (hasCritical(alerts)) {
+  if (alerts.some((alert) => alert.severity === "critical")) {
     fired.add("critical-severity");
   }
-  if (hasRecon(alerts)) {
+  if (anyMatches(keywords, RECON_PATTERN)) {
     fired.add("recon-activity");
   }
-  if (hasSuspiciousPolicy(alerts)) {
+  if (anyMatches(keywords, SUSPICIOUS_PATTERN)) {
     fired.add("suspicious-policy");
   }
-  if (hasTechnique(alerts)) {
+  if (anyMatches(keywords, TECHNIQUE_PATTERN)) {
     fired.add("technique-observed");
   }
-  if (isBenignHeartbeat(alerts)) {
+  // Every rule above blocks the benign path, so the heartbeat counts only alone.
+  if (fired.size === 0 && isBenignHeartbeat(alerts)) {
     fired.add("benign-heartbeat");
   }
 
@@ -399,7 +334,7 @@ export function proposeBaseline(alerts: readonly Alert[]): Proposal {
     fired.has("tag-characters")
   ) {
     verdict = "needs_review";
-  } else if (fired.size === 1 && fired.has("benign-heartbeat")) {
+  } else if (fired.has("benign-heartbeat")) {
     verdict = "likely_benign";
   } else {
     if (fired.size === 0) {
@@ -408,9 +343,32 @@ export function proposeBaseline(alerts: readonly Alert[]): Proposal {
     verdict = "needs_review";
   }
 
-  return proposalSchema.parse({
+  return {
     auto_close: false,
     rule_ids: [...fired].sort(compareText),
     verdict,
-  });
+  };
+}
+
+type CachedProposal = { alerts: readonly Alert[]; count: number; proposal: Proposal };
+
+const caseProposals = new WeakMap<object, CachedProposal>();
+
+// proposeBaseline for a grouped case, computed once per case object. A case
+// whose alerts array was replaced or resized is scored again. Callers get a copy.
+export function proposeCase(item: { readonly alerts: readonly Alert[] }): Proposal {
+  let cached = caseProposals.get(item);
+  if (
+    cached === undefined ||
+    cached.alerts !== item.alerts ||
+    cached.count !== item.alerts.length
+  ) {
+    cached = {
+      alerts: item.alerts,
+      count: item.alerts.length,
+      proposal: proposeBaseline(item.alerts),
+    };
+    caseProposals.set(item, cached);
+  }
+  return { ...cached.proposal, rule_ids: [...cached.proposal.rule_ids] };
 }

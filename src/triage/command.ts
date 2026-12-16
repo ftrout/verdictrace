@@ -1,14 +1,20 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 
-import { loadLabels } from "../baseline/score.js";
-import type { CliIo } from "../cli.js";
-import { groupAlerts, UngroupableTimestampError, type BuiltCase } from "../group/cases.js";
-import { LoaderIoError, loadJsonlFile, readUtf8File } from "../load/jsonl.js";
-import { escapeControlChars, type LoadBatch } from "../load/normalize.js";
+import {
+  groupBatch,
+  readAlerts,
+  readScoringInputs,
+  readText,
+  writeRejections,
+  type CliIo,
+} from "../cli-shared.js";
+import type { BuiltCase } from "../group/cases.js";
+import type { LoadBatch } from "../load/normalize.js";
 import { stableStringify } from "../stable-json.js";
 import { formatTriageSummary, liveTransport, triageCases, type TriageBatch } from "./client.js";
 import { compareTriage, formatCompareReport, loadTriageLines, recordedCalls } from "./compare.js";
+import { LIVE_CONCURRENCY } from "./config.js";
 import { MockFileError, defaultMockPath, loadMockFile, mockTransport } from "./mock.js";
 import { redactSecrets } from "./redact.js";
 
@@ -27,6 +33,8 @@ export function defaultLedgerPath(): string {
 }
 
 type Ready = { apiKey: string; kind: "live" } | { kind: "mock" };
+
+const LEDGER_FALLBACK = "ledger cannot be read; no model call was made";
 
 async function readKeyFile(path: string): Promise<{ key: string | undefined } | undefined> {
   try {
@@ -69,58 +77,53 @@ async function resolveMode(
   return { apiKey: key, kind: "live" };
 }
 
-function writeLoaderError(io: CliIo, error: LoaderIoError): void {
-  io.stderr(`${escapeControlChars(error.message)}\n`);
-}
-
-function writeRejections(io: CliIo, batch: LoadBatch): void {
-  for (const rejected of batch.rejected) {
-    io.stderr(`${escapeControlChars(rejected.message)}\n`);
-  }
-}
-
-async function loadCases(
-  command: TriageCommand,
-  io: CliIo,
-): Promise<{ batch: LoadBatch; cases: BuiltCase[] } | number> {
-  let batch: LoadBatch;
-  try {
-    batch = await loadJsonlFile(command.filePath);
-  } catch (error) {
-    if (error instanceof LoaderIoError) {
-      writeLoaderError(io, error);
-      return 1;
-    }
-    throw error;
-  }
-  try {
-    const cases = groupAlerts(batch.alerts, { windowMinutes: command.windowMinutes });
-    return { batch, cases };
-  } catch (error) {
-    if (error instanceof UngroupableTimestampError) {
-      io.stderr(`${error.message}\n`);
-      return 1;
-    }
-    throw error;
-  }
-}
-
-function writeLines(io: CliIo, batch: TriageBatch, rejected: number): void {
-  for (const line of batch.lines) {
-    io.stdout(`${stableStringify(line)}\n`);
-  }
+function writeLedgerProblem(io: CliIo, batch: TriageBatch): void {
   if (!batch.ledgerOk) {
-    io.stderr(`${batch.ledgerError ?? "ledger cannot be read; no model call was made"}\n`);
+    io.stderr(`${batch.ledgerError ?? LEDGER_FALLBACK}\n`);
   }
-  io.stderr(`${formatTriageSummary(batch.lines, rejected, batch.calls)}\n`);
 }
 
-function refuseLiveLedger(io: CliIo, batch: TriageBatch, live: boolean): number | undefined {
-  if (!live || batch.ledgerOk) {
-    return undefined;
+// Runs triage for the cases in the chosen mode. A live run that refused the
+// ledger, a missing mock file, or any other failure is reported here and
+// becomes exit 1. Error text is redacted before it is printed.
+async function runTriage(
+  command: TriageCommand,
+  mode: Ready,
+  cases: readonly BuiltCase[],
+  io: CliIo,
+): Promise<TriageBatch | number> {
+  const knownKey = mode.kind === "live" ? mode.apiKey : undefined;
+  let result: TriageBatch;
+  try {
+    const transport =
+      mode.kind === "live"
+        ? liveTransport(mode.apiKey)
+        : mockTransport(await loadMockFile(defaultMockPath()));
+    result = await triageCases(cases, {
+      concurrency: mode.kind === "live" ? LIVE_CONCURRENCY : 1,
+      ledgerPath: command.ledgerPath ?? defaultLedgerPath(),
+      transport,
+      ...(knownKey !== undefined ? { knownKey } : {}),
+    });
+  } catch (error) {
+    if (error instanceof MockFileError) {
+      io.stderr("cannot read recorded mocks\n");
+      return 1;
+    }
+    const message = error instanceof Error ? error.message : "triage failed";
+    io.stderr(`${redactSecrets(message, knownKey)}\n`);
+    return 1;
   }
-  io.stderr(`${batch.ledgerError ?? "ledger cannot be read; no model call was made"}\n`);
-  return 1;
+  if (mode.kind === "live" && !result.ledgerOk) {
+    writeLedgerProblem(io, result);
+    return 1;
+  }
+  return result;
+}
+
+function writeTriageSummary(io: CliIo, result: TriageBatch, batch: LoadBatch): void {
+  writeLedgerProblem(io, result);
+  io.stderr(`${formatTriageSummary(result.lines, batch.rejected.length, result.calls)}\n`);
 }
 
 export async function executeTriage(
@@ -132,66 +135,39 @@ export async function executeTriage(
   if (typeof mode === "number") {
     return mode;
   }
-  const loaded = await loadCases(command, io);
-  if (typeof loaded === "number") {
-    return loaded;
+  const batch = await readAlerts(io, command.filePath);
+  if (typeof batch === "number") {
+    return batch;
   }
-  const knownKey = mode.kind === "live" ? mode.apiKey : undefined;
-  try {
-    const transport =
-      mode.kind === "live"
-        ? liveTransport(mode.apiKey)
-        : mockTransport(await loadMockFile(defaultMockPath()));
-    const result = await triageCases(loaded.cases, {
-      ledgerPath: command.ledgerPath ?? defaultLedgerPath(),
-      transport,
-      ...(knownKey !== undefined ? { knownKey } : {}),
-    });
-    const refused = refuseLiveLedger(io, result, mode.kind === "live");
-    if (refused !== undefined) {
-      return refused;
-    }
-    writeLines(io, result, loaded.batch.rejected.length);
-    writeRejections(io, loaded.batch);
-    return 0;
-  } catch (error) {
-    if (error instanceof MockFileError) {
-      io.stderr("cannot read recorded mocks\n");
-      return 1;
-    }
-    const message = error instanceof Error ? error.message : "triage failed";
-    io.stderr(`${redactSecrets(message, knownKey)}\n`);
-    return 1;
+  const cases = groupBatch(io, batch, command.windowMinutes);
+  if (typeof cases === "number") {
+    return cases;
   }
+  const result = await runTriage(command, mode, cases, io);
+  if (typeof result === "number") {
+    return result;
+  }
+  for (const line of result.lines) {
+    io.stdout(`${stableStringify(line)}\n`);
+  }
+  writeTriageSummary(io, result, batch);
+  writeRejections(io, batch);
+  return 0;
 }
 
-async function executeCompareFrom(command: TriageCommand, io: CliIo): Promise<number> {
-  if (command.labelsPath === undefined || command.fromPath === undefined) {
-    return 2;
+async function executeCompareFrom(
+  command: TriageCommand,
+  labelsPath: string,
+  fromPath: string,
+  io: CliIo,
+): Promise<number> {
+  const inputs = await readScoringInputs(io, command.filePath, labelsPath, command.windowMinutes);
+  if (typeof inputs === "number") {
+    return inputs;
   }
-  let labelsText: string;
-  let triageText: string;
-  let loaded: { batch: LoadBatch; cases: BuiltCase[] } | number;
-  try {
-    labelsText = await readUtf8File(command.labelsPath);
-    triageText = await readUtf8File(command.fromPath);
-    loaded = await loadCases(command, io);
-  } catch (error) {
-    if (error instanceof LoaderIoError) {
-      writeLoaderError(io, error);
-      return 1;
-    }
-    throw error;
-  }
-  if (typeof loaded === "number") {
-    return loaded;
-  }
-  const labels = loadLabels(labelsText);
-  if (!labels.ok) {
-    for (const message of labels.messages) {
-      io.stderr(`${escapeControlChars(message)}\n`);
-    }
-    return 1;
+  const triageText = await readText(io, fromPath);
+  if (typeof triageText === "number") {
+    return triageText;
   }
   const saved = loadTriageLines(triageText);
   if (!saved.ok) {
@@ -205,12 +181,12 @@ async function executeCompareFrom(command: TriageCommand, io: CliIo): Promise<nu
     io.stderr("saved triage file call count is inconsistent. No model call was made.\n");
     return 1;
   }
-  const report = compareTriage(saved.lines, loaded.cases, labels.labels, calls);
+  const report = compareTriage(saved.lines, inputs.cases, inputs.labels, calls);
   for (const line of formatCompareReport(report)) {
     io.stdout(`${line}\n`);
   }
   io.stderr("scored saved triage; no model call was made\n");
-  writeRejections(io, loaded.batch);
+  writeRejections(io, inputs.batch);
   return 0;
 }
 
@@ -223,66 +199,30 @@ export async function executeCompare(
     return 2;
   }
   if (command.fromPath !== undefined) {
-    return executeCompareFrom(command, io);
+    return executeCompareFrom(command, command.labelsPath, command.fromPath, io);
   }
   const mode = await resolveMode(command, env, io);
   if (typeof mode === "number") {
     return mode;
   }
-  let labelsText: string;
-  let loaded: { batch: LoadBatch; cases: BuiltCase[] } | number;
-  try {
-    labelsText = await readUtf8File(command.labelsPath);
-    loaded = await loadCases(command, io);
-  } catch (error) {
-    if (error instanceof LoaderIoError) {
-      writeLoaderError(io, error);
-      return 1;
-    }
-    throw error;
+  const inputs = await readScoringInputs(
+    io,
+    command.filePath,
+    command.labelsPath,
+    command.windowMinutes,
+  );
+  if (typeof inputs === "number") {
+    return inputs;
   }
-  if (typeof loaded === "number") {
-    return loaded;
+  const result = await runTriage(command, mode, inputs.cases, io);
+  if (typeof result === "number") {
+    return result;
   }
-  const labels = loadLabels(labelsText);
-  if (!labels.ok) {
-    for (const message of labels.messages) {
-      io.stderr(`${escapeControlChars(message)}\n`);
-    }
-    return 1;
+  const report = compareTriage(result.lines, inputs.cases, inputs.labels, result.calls);
+  for (const line of formatCompareReport(report)) {
+    io.stdout(`${line}\n`);
   }
-  const knownKey = mode.kind === "live" ? mode.apiKey : undefined;
-  try {
-    const transport =
-      mode.kind === "live"
-        ? liveTransport(mode.apiKey)
-        : mockTransport(await loadMockFile(defaultMockPath()));
-    const result = await triageCases(loaded.cases, {
-      ledgerPath: command.ledgerPath ?? defaultLedgerPath(),
-      transport,
-      ...(knownKey !== undefined ? { knownKey } : {}),
-    });
-    const refused = refuseLiveLedger(io, result, mode.kind === "live");
-    if (refused !== undefined) {
-      return refused;
-    }
-    const report = compareTriage(result.lines, loaded.cases, labels.labels, result.calls);
-    for (const line of formatCompareReport(report)) {
-      io.stdout(`${line}\n`);
-    }
-    if (!result.ledgerOk) {
-      io.stderr(`${result.ledgerError ?? "ledger cannot be read; no model call was made"}\n`);
-    }
-    io.stderr(`${formatTriageSummary(result.lines, loaded.batch.rejected.length, result.calls)}\n`);
-    writeRejections(io, loaded.batch);
-    return 0;
-  } catch (error) {
-    if (error instanceof MockFileError) {
-      io.stderr("cannot read recorded mocks\n");
-      return 1;
-    }
-    const message = error instanceof Error ? error.message : "triage failed";
-    io.stderr(`${redactSecrets(message, knownKey)}\n`);
-    return 1;
-  }
+  writeTriageSummary(io, result, inputs.batch);
+  writeRejections(io, inputs.batch);
+  return 0;
 }

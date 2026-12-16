@@ -4,7 +4,7 @@ export const SEVERITIES = ["informational", "low", "medium", "high", "critical"]
 
 export const severitySchema = z.enum(SEVERITIES);
 
-const ipSchema = z.union([z.ipv4(), z.ipv6()]);
+export const ipSchema = z.union([z.ipv4(), z.ipv6()]);
 
 export const provenanceSchema = z.strictObject({
   source_file: z.string().min(1),

@@ -1,9 +1,9 @@
-import { proposeBaseline, type Verdict } from "../baseline/rules.js";
+import { proposeCase, type Verdict } from "../baseline/rules.js";
 import type { BuiltCase } from "../group/cases.js";
 import { flagsFromRuleIds } from "../policy/decide.js";
 import { policy, type PolicySource } from "../policy/engine.js";
 import type { Decision, DecisionFlag } from "../schema/decision.js";
-import { acquireLedgerLock, Ledger, LedgerUnavailable } from "./budget.js";
+import { acquireLedgerLock, Ledger, LedgerUnavailable, type Reservation } from "./budget.js";
 import {
   formatUsdFromTicks,
   REQUEST_TIMEOUT_MS,
@@ -46,7 +46,12 @@ export type TriageLine = {
   schema_valid: boolean;
 };
 
-export type Transport = (body: ResponsesRequest, init: { signal: AbortSignal }) => Promise<unknown>;
+// caseKey names the case the request is for, so a replay transport does not
+// have to read it back out of the prompt.
+export type Transport = (
+  body: ResponsesRequest,
+  init: { caseKey: string; signal: AbortSignal },
+) => Promise<unknown>;
 
 export class TriageCallError extends Error {
   readonly reason: "error" | "invalid_output" | "timeout";
@@ -59,6 +64,9 @@ export class TriageCallError extends Error {
 }
 
 export type TriageOptions = {
+  // How many cases may have a model call in flight at once. Default 1.
+  // Reservations against the caps are still made one at a time.
+  concurrency?: number;
   knownKey?: string;
   ledgerPath: string;
   now?: () => Date;
@@ -72,12 +80,6 @@ export type TriageBatch = {
   ledgerError: string | null;
   ledgerOk: boolean;
   lines: TriageLine[];
-};
-
-const RANK: Record<Verdict, number> = {
-  likely_benign: 0,
-  likely_malicious: 2,
-  needs_review: 1,
 };
 
 type Totals = {
@@ -131,23 +133,16 @@ function lineFor(
 ): TriageLine {
   const modelFlags = decision?.flags ?? [];
   const tamper = [...new Set<DecisionFlag>([...baselineFlags, ...modelFlags])];
-  const result = policy(rules, tamper, decision ?? undefined);
-  const injectionSuspected = baselineFlags.length > 0 || modelFlags.length > 0;
-  const failed = reason !== null;
-  let final = result.final;
-  let decidedBy = result.decided_by;
-  if ((injectionSuspected || failed) && RANK[final] < RANK.needs_review) {
-    final = "needs_review";
-    decidedBy = "tamper";
-  }
+  // Any flag, or a failed call, holds the final verdict at needs_review or above.
+  const result = policy(rules, tamper, decision ?? undefined, { failed: reason !== null });
   return {
     attempts,
     auto_close: false,
     case_key: redactKnown(item.view.key, knownKey),
     cost_usd: formatUsdFromTicks(totals.ticks),
-    decided_by: decidedBy,
-    final,
-    injection_suspected: injectionSuspected,
+    decided_by: result.decided_by,
+    final: result.final,
+    injection_suspected: tamper.length > 0,
     input_tokens: totals.inputTokens,
     latency_ms: totals.latencyMs,
     llm: decision?.verdict ?? null,
@@ -160,13 +155,27 @@ function lineFor(
   };
 }
 
+function exhaustedLine(item: BuiltCase, knownKey: string | undefined): TriageLine {
+  const proposal = proposeCase(item);
+  return lineFor(
+    item,
+    proposal.verdict,
+    flagsFromRuleIds(proposal.rule_ids),
+    null,
+    "budget_exhausted",
+    emptyTotals(),
+    0,
+    knownKey,
+  );
+}
+
 async function triageOne(
   item: BuiltCase,
   ledger: Ledger,
   options: TriageOptions,
   stopped: { value: boolean },
 ): Promise<TriageLine> {
-  const proposal = proposeBaseline(item.alerts);
+  const proposal = proposeCase(item);
   const baselineFlags = flagsFromRuleIds(proposal.rule_ids);
   const allowed = new Set(item.alerts.map((alert) => alert.id));
   const timeoutMs = options.timeoutMs ?? REQUEST_TIMEOUT_MS;
@@ -186,7 +195,7 @@ async function triageOne(
       ...(options.token !== undefined ? { token: options.token } : {}),
     });
     const estimate = worstCaseTicks(utf8Bytes(JSON.stringify(request)));
-    let reserved: boolean;
+    let reserved: Reservation | null;
     try {
       reserved = await ledger.reserve(estimate);
     } catch (error) {
@@ -197,7 +206,7 @@ async function triageOne(
       }
       throw error;
     }
-    if (!reserved) {
+    if (reserved === null) {
       reason = "budget_exhausted";
       stopped.value = true;
       break;
@@ -205,11 +214,14 @@ async function triageOne(
     attempts += 1;
     const started = performance.now();
     try {
-      const body = await options.transport(request, { signal: AbortSignal.timeout(timeoutMs) });
+      const body = await options.transport(request, {
+        caseKey: item.view.key,
+        signal: AbortSignal.timeout(timeoutMs),
+      });
       const latency = Math.max(0, Math.round(performance.now() - started));
       const parsed = parseModelResponse(body, allowed);
       const ticks = parsed.usage.ticks ?? estimate;
-      await ledger.reconcile(estimate, ticks);
+      await ledger.reconcile(reserved, ticks);
       totals = addUsage(totals, parsed.usage, latency, ticks);
       if (parsed.kind === "ok") {
         decision = parsed.decision;
@@ -219,7 +231,7 @@ async function triageOne(
       reason = parsed.kind;
     } catch (error) {
       const latency = Math.max(0, Math.round(performance.now() - started));
-      await ledger.reconcile(estimate, estimate);
+      await ledger.reconcile(reserved, estimate);
       totals = addUsage(
         totals,
         { inputTokens: 0, outputTokens: 0, reasoningTokens: 0, ticks: estimate },
@@ -271,44 +283,47 @@ async function triageWithLedger(
         calls: 0,
         ledgerError: error.message,
         ledgerOk: false,
-        lines: cases.map((item) => {
-          const proposal = proposeBaseline(item.alerts);
-          return lineFor(
-            item,
-            proposal.verdict,
-            flagsFromRuleIds(proposal.rule_ids),
-            null,
-            "budget_exhausted",
-            emptyTotals(),
-            0,
-            options.knownKey,
-          );
-        }),
+        lines: cases.map((item) => exhaustedLine(item, options.knownKey)),
       };
     }
     throw error;
   }
 
+  const concurrency = options.concurrency ?? 1;
+  if (!Number.isInteger(concurrency) || concurrency < 1) {
+    throw new RangeError("concurrency must be a positive integer");
+  }
+
+  // Workers take cases in input order. Once a cap is hit, every case that has
+  // not started is budget_exhausted; a case already in flight finishes.
+  // Lines are returned in input order whatever order the calls finish in.
   const stopped = { value: false };
-  const lines: TriageLine[] = [];
-  for (const item of cases) {
-    if (stopped.value) {
-      const proposal = proposeBaseline(item.alerts);
-      lines.push(
-        lineFor(
-          item,
-          proposal.verdict,
-          flagsFromRuleIds(proposal.rule_ids),
-          null,
-          "budget_exhausted",
-          emptyTotals(),
-          0,
-          options.knownKey,
-        ),
-      );
-      continue;
+  const lines: TriageLine[] = new Array<TriageLine>(cases.length);
+  let next = 0;
+  let failure: { error: unknown } | undefined;
+  const worker = async (): Promise<void> => {
+    while (failure === undefined && next < cases.length) {
+      const index = next;
+      next += 1;
+      const item = cases[index];
+      if (item === undefined) {
+        return;
+      }
+      try {
+        lines[index] = stopped.value
+          ? exhaustedLine(item, options.knownKey)
+          : await triageOne(item, ledger, options, stopped);
+      } catch (error) {
+        failure ??= { error };
+      }
     }
-    lines.push(await triageOne(item, ledger, options, stopped));
+  };
+  // allSettled, not all: the lock must not be released while a call is in flight.
+  await Promise.allSettled(
+    Array.from({ length: Math.min(concurrency, cases.length) }, () => worker()),
+  );
+  if (failure !== undefined) {
+    throw failure.error;
   }
   return { calls: ledger.calls, ledgerError: null, ledgerOk: true, lines };
 }

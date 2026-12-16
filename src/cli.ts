@@ -1,21 +1,19 @@
-import { proposeBaseline } from "./baseline/rules.js";
-import { formatScoreReport, loadLabels, scoreProposals } from "./baseline/score.js";
-import { executeCompare, executeTriage, type TriageCommand } from "./triage/command.js";
-import {
-  DEFAULT_WINDOW_MINUTES,
-  formatGroupSummary,
-  groupAlerts,
-  UngroupableTimestampError,
-  type BuiltCase,
-} from "./group/cases.js";
-import { LoaderIoError, loadJsonlFile, readUtf8File } from "./load/jsonl.js";
-import { escapeControlChars, type LoadBatch } from "./load/normalize.js";
-import { stableStringify } from "./stable-json.js";
+import { parseArgs, type ParseArgsOptionsConfig } from "node:util";
 
-export type CliIo = {
-  stdout: (chunk: string) => void;
-  stderr: (chunk: string) => void;
-};
+import { proposeBaseline, proposeCase } from "./baseline/rules.js";
+import { formatScoreReport, scoreProposals } from "./baseline/score.js";
+import {
+  groupBatch,
+  readAlerts,
+  readScoringInputs,
+  writeRejections,
+  type CliIo,
+} from "./cli-shared.js";
+import { DEFAULT_WINDOW_MINUTES, formatGroupSummary, type BuiltCase } from "./group/cases.js";
+import { stableStringify } from "./stable-json.js";
+import { executeCompare, executeTriage, type TriageCommand } from "./triage/command.js";
+
+export type { CliIo } from "./cli-shared.js";
 
 const USAGE = [
   "Usage: verdictrace <command> [options]",
@@ -58,337 +56,163 @@ type ParsedArgs =
   | (TriageCommand & { kind: "compare" })
   | (TriageCommand & { kind: "triage" });
 
-function parseWindowMinutes(text: string): number | null {
+const USAGE_ERROR = { kind: "usage" } as const;
+
+type OptionName = "api-key-file" | "baseline" | "from" | "labels" | "ledger" | "live" | "window";
+
+const FLAGS: ReadonlySet<OptionName> = new Set<OptionName>(["baseline", "live"]);
+
+type CommandLine = { filePath: string; values: Partial<Record<OptionName, string>> };
+
+// One positional file and the allowed options, each at most once. Rejected:
+// an empty argument, an unknown option, a flag with a value, a repeated option,
+// a missing or empty value, a separate value that starts with "-", "--", and a
+// positional that starts with "-". `--name=-value` is accepted. Flags map to "".
+function parseCommandLine(
+  args: readonly string[],
+  allowed: readonly OptionName[],
+): CommandLine | undefined {
+  if (args.some((arg) => arg.length === 0)) {
+    return undefined;
+  }
+  const options: ParseArgsOptionsConfig = {};
+  for (const name of allowed) {
+    options[name] = { type: FLAGS.has(name) ? "boolean" : "string" };
+  }
+  let tokens;
+  try {
+    // strict rejects unknown options, `--flag=value`, a missing value, and a
+    // separate value that starts with "-".
+    ({ tokens } = parseArgs({
+      allowPositionals: true,
+      args: [...args],
+      options,
+      strict: true,
+      tokens: true,
+    }));
+  } catch {
+    return undefined;
+  }
+
+  let filePath: string | undefined;
+  const values: Partial<Record<OptionName, string>> = {};
+  for (const token of tokens) {
+    if (token.kind === "option-terminator") {
+      return undefined;
+    }
+    if (token.kind === "positional") {
+      if (filePath !== undefined || token.value.startsWith("-")) {
+        return undefined;
+      }
+      filePath = token.value;
+      continue;
+    }
+    const name = token.name as OptionName;
+    if (values[name] !== undefined) {
+      return undefined;
+    }
+    if (FLAGS.has(name)) {
+      values[name] = "";
+      continue;
+    }
+    if (token.value === undefined || token.value.length === 0) {
+      return undefined;
+    }
+    values[name] = token.value;
+  }
+  if (filePath === undefined) {
+    return undefined;
+  }
+  return { filePath, values };
+}
+
+function parseWindowMinutes(text: string | undefined): number | null {
+  if (text === undefined) {
+    return DEFAULT_WINDOW_MINUTES;
+  }
   if (!/^[1-9][0-9]{0,8}$/.test(text)) {
     return null;
   }
-  const value = Number(text);
-  if (!Number.isSafeInteger(value)) {
-    return null;
-  }
-  return value;
+  return Number(text);
 }
 
 function parseGroup(args: readonly string[]): ParsedArgs {
-  let filePath: string | undefined;
-  let windowMinutes = DEFAULT_WINDOW_MINUTES;
-  let baseline = false;
-  let sawWindow = false;
-  let sawBaseline = false;
-
-  for (let index = 0; index < args.length; index += 1) {
-    const arg = args[index];
-    if (arg === undefined || arg.length === 0) {
-      return { kind: "usage" };
-    }
-    if (arg === "--baseline") {
-      if (sawBaseline) {
-        return { kind: "usage" };
-      }
-      sawBaseline = true;
-      baseline = true;
-      continue;
-    }
-    if (arg.startsWith("--baseline=")) {
-      return { kind: "usage" };
-    }
-    if (arg === "--window" || arg.startsWith("--window=")) {
-      if (sawWindow) {
-        return { kind: "usage" };
-      }
-      sawWindow = true;
-      const inline = arg.startsWith("--window=") ? arg.slice("--window=".length) : undefined;
-      const text = inline ?? args[index + 1];
-      if (inline === undefined) {
-        index += 1;
-      }
-      if (text === undefined || text.length === 0 || text.startsWith("-")) {
-        return { kind: "usage" };
-      }
-      const parsed = parseWindowMinutes(text);
-      if (parsed === null) {
-        return { kind: "usage" };
-      }
-      windowMinutes = parsed;
-      continue;
-    }
-    if (arg.startsWith("-")) {
-      return { kind: "usage" };
-    }
-    if (filePath !== undefined) {
-      return { kind: "usage" };
-    }
-    filePath = arg;
+  const line = parseCommandLine(args, ["baseline", "window"]);
+  const windowMinutes = parseWindowMinutes(line?.values.window);
+  if (line === undefined || windowMinutes === null) {
+    return USAGE_ERROR;
   }
-
-  if (filePath === undefined) {
-    return { kind: "usage" };
-  }
-  return { kind: "group", baseline, filePath, windowMinutes };
+  return {
+    baseline: line.values.baseline !== undefined,
+    filePath: line.filePath,
+    kind: "group",
+    windowMinutes,
+  };
 }
 
 function parseScore(args: readonly string[]): ParsedArgs {
-  let filePath: string | undefined;
-  let labelsPath: string | undefined;
-  let windowMinutes = DEFAULT_WINDOW_MINUTES;
-  let sawWindow = false;
-  let sawLabels = false;
-
-  for (let index = 0; index < args.length; index += 1) {
-    const arg = args[index];
-    if (arg === undefined || arg.length === 0) {
-      return { kind: "usage" };
-    }
-    if (arg === "--labels" || arg.startsWith("--labels=")) {
-      if (sawLabels) {
-        return { kind: "usage" };
-      }
-      sawLabels = true;
-      const inline = arg.startsWith("--labels=") ? arg.slice("--labels=".length) : undefined;
-      const text = inline ?? args[index + 1];
-      if (inline === undefined) {
-        index += 1;
-      }
-      if (text === undefined || text.length === 0 || text.startsWith("-")) {
-        return { kind: "usage" };
-      }
-      labelsPath = text;
-      continue;
-    }
-    if (arg === "--window" || arg.startsWith("--window=")) {
-      if (sawWindow) {
-        return { kind: "usage" };
-      }
-      sawWindow = true;
-      const inline = arg.startsWith("--window=") ? arg.slice("--window=".length) : undefined;
-      const text = inline ?? args[index + 1];
-      if (inline === undefined) {
-        index += 1;
-      }
-      if (text === undefined || text.length === 0 || text.startsWith("-")) {
-        return { kind: "usage" };
-      }
-      const parsed = parseWindowMinutes(text);
-      if (parsed === null) {
-        return { kind: "usage" };
-      }
-      windowMinutes = parsed;
-      continue;
-    }
-    if (arg.startsWith("-")) {
-      return { kind: "usage" };
-    }
-    if (filePath !== undefined) {
-      return { kind: "usage" };
-    }
-    filePath = arg;
+  const line = parseCommandLine(args, ["labels", "window"]);
+  const windowMinutes = parseWindowMinutes(line?.values.window);
+  const labelsPath = line?.values.labels;
+  if (line === undefined || windowMinutes === null || labelsPath === undefined) {
+    return USAGE_ERROR;
   }
-
-  if (filePath === undefined || labelsPath === undefined) {
-    return { kind: "usage" };
-  }
-  return { kind: "score", filePath, labelsPath, windowMinutes };
-}
-
-function takeValue(
-  arg: string,
-  name: string,
-  args: readonly string[],
-  index: number,
-): { next: number; value: string } | undefined {
-  const prefix = `${name}=`;
-  if (arg === name) {
-    const value = args[index + 1];
-    if (value === undefined || value.length === 0 || value.startsWith("-")) {
-      return undefined;
-    }
-    return { next: index + 1, value };
-  }
-  if (arg.startsWith(prefix)) {
-    const value = arg.slice(prefix.length);
-    if (value.length === 0) {
-      return undefined;
-    }
-    return { next: index, value };
-  }
-  return undefined;
+  return { filePath: line.filePath, kind: "score", labelsPath, windowMinutes };
 }
 
 function parseTriageCommand(args: readonly string[], kind: "compare" | "triage"): ParsedArgs {
-  let filePath: string | undefined;
-  let labelsPath: string | undefined;
-  let ledgerPath: string | undefined;
-  let fromPath: string | undefined;
-  let apiKeyFile: string | undefined;
-  let windowMinutes = DEFAULT_WINDOW_MINUTES;
-  let live = false;
-  let sawWindow = false;
-  let sawLive = false;
-  let sawLedger = false;
-  let sawKey = false;
-  let sawLabels = false;
-  let sawFrom = false;
-
-  for (let index = 0; index < args.length; index += 1) {
-    const arg = args[index];
-    if (arg === undefined || arg.length === 0) {
-      return { kind: "usage" };
-    }
-    if (arg === "--live") {
-      if (sawLive) {
-        return { kind: "usage" };
-      }
-      sawLive = true;
-      live = true;
-      continue;
-    }
-    if (arg.startsWith("--live=")) {
-      return { kind: "usage" };
-    }
-    if (arg === "--window" || arg.startsWith("--window=")) {
-      if (sawWindow) {
-        return { kind: "usage" };
-      }
-      sawWindow = true;
-      const taken = takeValue(arg, "--window", args, index);
-      if (taken === undefined) {
-        return { kind: "usage" };
-      }
-      const parsed = parseWindowMinutes(taken.value);
-      if (parsed === null) {
-        return { kind: "usage" };
-      }
-      windowMinutes = parsed;
-      index = taken.next;
-      continue;
-    }
-    if (arg === "--from" || arg.startsWith("--from=")) {
-      if (kind !== "compare" || sawFrom) {
-        return { kind: "usage" };
-      }
-      sawFrom = true;
-      const taken = takeValue(arg, "--from", args, index);
-      if (taken === undefined) {
-        return { kind: "usage" };
-      }
-      fromPath = taken.value;
-      index = taken.next;
-      continue;
-    }
-    if (arg === "--labels" || arg.startsWith("--labels=")) {
-      if (kind === "triage" || sawLabels) {
-        return { kind: "usage" };
-      }
-      sawLabels = true;
-      const taken = takeValue(arg, "--labels", args, index);
-      if (taken === undefined) {
-        return { kind: "usage" };
-      }
-      labelsPath = taken.value;
-      index = taken.next;
-      continue;
-    }
-    if (arg === "--ledger" || arg.startsWith("--ledger=")) {
-      if (sawLedger) {
-        return { kind: "usage" };
-      }
-      sawLedger = true;
-      const taken = takeValue(arg, "--ledger", args, index);
-      if (taken === undefined) {
-        return { kind: "usage" };
-      }
-      ledgerPath = taken.value;
-      index = taken.next;
-      continue;
-    }
-    if (arg === "--api-key-file" || arg.startsWith("--api-key-file=")) {
-      if (sawKey) {
-        return { kind: "usage" };
-      }
-      sawKey = true;
-      const taken = takeValue(arg, "--api-key-file", args, index);
-      if (taken === undefined) {
-        return { kind: "usage" };
-      }
-      apiKeyFile = taken.value;
-      index = taken.next;
-      continue;
-    }
-    if (arg.startsWith("-")) {
-      return { kind: "usage" };
-    }
-    if (filePath !== undefined) {
-      return { kind: "usage" };
-    }
-    filePath = arg;
+  const shared: OptionName[] = ["api-key-file", "ledger", "live", "window"];
+  const line = parseCommandLine(args, kind === "compare" ? [...shared, "from", "labels"] : shared);
+  const windowMinutes = parseWindowMinutes(line?.values.window);
+  if (line === undefined || windowMinutes === null) {
+    return USAGE_ERROR;
   }
-
-  if (filePath === undefined) {
-    return { kind: "usage" };
+  const { values } = line;
+  const live = values.live !== undefined;
+  if (kind === "compare" && values.labels === undefined) {
+    return USAGE_ERROR;
   }
-  if (kind === "compare" && labelsPath === undefined) {
-    return { kind: "usage" };
-  }
-  if (fromPath !== undefined && (live || apiKeyFile !== undefined || ledgerPath !== undefined)) {
-    return { kind: "usage" };
+  // --from scores a saved file. A flag that only matters for a model call is a mistake there.
+  if (
+    values.from !== undefined &&
+    (live || values["api-key-file"] !== undefined || values.ledger !== undefined)
+  ) {
+    return USAGE_ERROR;
   }
   return {
-    apiKeyFile,
-    filePath,
-    fromPath,
+    apiKeyFile: values["api-key-file"],
+    filePath: line.filePath,
+    fromPath: values.from,
     kind,
-    labelsPath,
-    ledgerPath,
+    labelsPath: values.labels,
+    ledgerPath: values.ledger,
     live,
     windowMinutes,
   };
 }
 
-function parseArgs(argv: readonly string[]): ParsedArgs {
+function parseArgv(argv: readonly string[]): ParsedArgs {
   if (argv.length === 1 && (argv[0] === "-h" || argv[0] === "--help")) {
     return { kind: "help" };
   }
-  const command = argv[0];
-  if (command === "normalize") {
-    if (argv.length !== 2) {
-      return { kind: "usage" };
+  const [command, ...rest] = argv;
+  switch (command) {
+    case "normalize": {
+      const filePath = rest[0];
+      if (rest.length !== 1 || filePath === undefined || filePath.length === 0) {
+        return USAGE_ERROR;
+      }
+      return { filePath, kind: "normalize" };
     }
-    const filePath = argv[1];
-    if (filePath === undefined || filePath.length === 0) {
-      return { kind: "usage" };
-    }
-    return { kind: "normalize", filePath };
-  }
-  if (command === "group") {
-    return parseGroup(argv.slice(1));
-  }
-  if (command === "score") {
-    return parseScore(argv.slice(1));
-  }
-  if (command === "triage") {
-    return parseTriageCommand(argv.slice(1), "triage");
-  }
-  if (command === "compare") {
-    return parseTriageCommand(argv.slice(1), "compare");
-  }
-  return { kind: "usage" };
-}
-
-function writeLoaderError(io: CliIo, error: LoaderIoError): void {
-  io.stderr(`${escapeControlChars(error.message)}\n`);
-}
-
-function writeUngroupable(io: CliIo, error: unknown): number | undefined {
-  if (error instanceof UngroupableTimestampError) {
-    io.stderr(`${error.message}\n`);
-    return 1;
-  }
-  return undefined;
-}
-
-function writeRejections(io: CliIo, batch: LoadBatch): void {
-  for (const rejected of batch.rejected) {
-    io.stderr(`${escapeControlChars(rejected.message)}\n`);
+    case "group":
+      return parseGroup(rest);
+    case "score":
+      return parseScore(rest);
+    case "triage":
+    case "compare":
+      return parseTriageCommand(rest, command);
+    default:
+      return USAGE_ERROR;
   }
 }
 
@@ -403,17 +227,10 @@ function serializeCase(item: BuiltCase, baseline: boolean): string {
 }
 
 async function runNormalize(filePath: string, io: CliIo): Promise<number> {
-  let batch: LoadBatch;
-  try {
-    batch = await loadJsonlFile(filePath);
-  } catch (error) {
-    if (error instanceof LoaderIoError) {
-      writeLoaderError(io, error);
-      return 1;
-    }
-    throw error;
+  const batch = await readAlerts(io, filePath);
+  if (typeof batch === "number") {
+    return batch;
   }
-
   for (const alert of batch.alerts) {
     io.stdout(`${JSON.stringify(alert)}\n`);
   }
@@ -428,26 +245,13 @@ async function runGroup(
   baseline: boolean,
   io: CliIo,
 ): Promise<number> {
-  let batch: LoadBatch;
-  try {
-    batch = await loadJsonlFile(filePath);
-  } catch (error) {
-    if (error instanceof LoaderIoError) {
-      writeLoaderError(io, error);
-      return 1;
-    }
-    throw error;
+  const batch = await readAlerts(io, filePath);
+  if (typeof batch === "number") {
+    return batch;
   }
-
-  let cases: BuiltCase[];
-  try {
-    cases = groupAlerts(batch.alerts, { windowMinutes });
-  } catch (error) {
-    const code = writeUngroupable(io, error);
-    if (code !== undefined) {
-      return code;
-    }
-    throw error;
+  const cases = groupBatch(io, batch, windowMinutes);
+  if (typeof cases === "number") {
+    return cases;
   }
   for (const item of cases) {
     io.stdout(`${serializeCase(item, baseline)}\n`);
@@ -463,49 +267,19 @@ async function runScore(
   windowMinutes: number,
   io: CliIo,
 ): Promise<number> {
-  let batch: LoadBatch;
-  let labelsText: string;
-  try {
-    batch = await loadJsonlFile(filePath);
-    labelsText = await readUtf8File(labelsPath);
-  } catch (error) {
-    if (error instanceof LoaderIoError) {
-      writeLoaderError(io, error);
-      return 1;
-    }
-    throw error;
-  }
-
-  const loaded = loadLabels(labelsText);
-  if (!loaded.ok) {
-    for (const message of loaded.messages) {
-      io.stderr(`${escapeControlChars(message)}\n`);
-    }
-    return 1;
-  }
-
-  let cases: BuiltCase[];
-  try {
-    cases = groupAlerts(batch.alerts, { windowMinutes });
-  } catch (error) {
-    const code = writeUngroupable(io, error);
-    if (code !== undefined) {
-      return code;
-    }
-    throw error;
+  const inputs = await readScoringInputs(io, filePath, labelsPath, windowMinutes);
+  if (typeof inputs === "number") {
+    return inputs;
   }
   const report = scoreProposals(
-    cases.map((item) => ({
-      key: item.view.key,
-      verdict: proposeBaseline(item.alerts).verdict,
-    })),
-    loaded.labels,
-    batch.rejected.length,
+    inputs.cases.map((item) => ({ key: item.view.key, verdict: proposeCase(item).verdict })),
+    inputs.labels,
+    inputs.batch.rejected.length,
   );
   for (const line of formatScoreReport(report)) {
     io.stdout(`${line}\n`);
   }
-  writeRejections(io, batch);
+  writeRejections(io, inputs.batch);
   return 0;
 }
 
@@ -514,26 +288,23 @@ export async function runCli(
   io: CliIo,
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<number> {
-  const parsed = parseArgs(argv);
-  if (parsed.kind === "help") {
-    io.stdout(USAGE);
-    return 0;
+  const parsed = parseArgv(argv);
+  switch (parsed.kind) {
+    case "help":
+      io.stdout(USAGE);
+      return 0;
+    case "usage":
+      io.stderr(USAGE);
+      return 2;
+    case "normalize":
+      return runNormalize(parsed.filePath, io);
+    case "group":
+      return runGroup(parsed.filePath, parsed.windowMinutes, parsed.baseline, io);
+    case "score":
+      return runScore(parsed.filePath, parsed.labelsPath, parsed.windowMinutes, io);
+    case "triage":
+      return executeTriage(parsed, io, env);
+    case "compare":
+      return executeCompare(parsed, io, env);
   }
-  if (parsed.kind === "usage") {
-    io.stderr(USAGE);
-    return 2;
-  }
-  if (parsed.kind === "normalize") {
-    return runNormalize(parsed.filePath, io);
-  }
-  if (parsed.kind === "group") {
-    return runGroup(parsed.filePath, parsed.windowMinutes, parsed.baseline, io);
-  }
-  if (parsed.kind === "triage") {
-    return executeTriage(parsed, io, env);
-  }
-  if (parsed.kind === "compare") {
-    return executeCompare(parsed, io, env);
-  }
-  return runScore(parsed.filePath, parsed.labelsPath, parsed.windowMinutes, io);
 }

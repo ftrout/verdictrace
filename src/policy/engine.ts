@@ -2,13 +2,14 @@ import { z } from "zod";
 
 import { verdictSchema, type Verdict } from "../baseline/rules.js";
 import { decisionFlagSchema, type DecisionFlag } from "../schema/decision.js";
+import { isRecord } from "../shared.js";
 
 export const POLICY_SOURCES = ["llm", "rules", "tamper"] as const;
 
 export const policySourceSchema = z.enum(POLICY_SOURCES);
 
 // likely_benign < needs_review < likely_malicious. Array order elsewhere is alphabetical.
-const VERDICT_RANK: Record<Verdict, number> = {
+export const VERDICT_RANK: Readonly<Record<Verdict, number>> = {
   likely_benign: 0,
   likely_malicious: 2,
   needs_review: 1,
@@ -30,10 +31,6 @@ function verdictRank(verdict: Verdict): number {
   return VERDICT_RANK[verdict];
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 // A verdict string, or an object with a verdict string. Anything else is invalid.
 // Invalid output is ignored. This function does not call the value.
 function readLlmVerdict(llm: unknown): Verdict | undefined {
@@ -53,8 +50,14 @@ function readLlmVerdict(llm: unknown): Verdict | undefined {
   }
 }
 
-export function tamperFloor(flags: readonly DecisionFlag[]): Verdict {
-  return flags.length > 0 ? "needs_review" : "likely_benign";
+export type PolicyOptions = {
+  // The model call failed (invalid output, refusal, timeout, error, or no
+  // budget). That holds the floor at needs_review like a tamper flag does.
+  failed?: boolean;
+};
+
+export function tamperFloor(flags: readonly DecisionFlag[], failed = false): Verdict {
+  return flags.length > 0 || failed ? "needs_review" : "likely_benign";
 }
 
 // final = max(rules, tamper floor, llm). A later input that only ties did not raise.
@@ -64,10 +67,11 @@ export function policy(
   rules: Verdict,
   tamper: readonly DecisionFlag[],
   llm?: unknown,
+  options: PolicyOptions = {},
 ): PolicyResult {
   const rulesVerdict = verdictSchema.parse(rules);
   const flags = z.array(decisionFlagSchema).parse([...tamper]);
-  const floor = tamperFloor(flags);
+  const floor = tamperFloor(flags, options.failed === true);
   const llmVerdict = readLlmVerdict(llm);
 
   let final: Verdict = rulesVerdict;
