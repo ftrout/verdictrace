@@ -75,58 +75,38 @@ function runHead(
   filePath: string,
 ): Promise<{ code: number | null; head: string; stderr: string }> {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [binPath, "normalize", filePath], {
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    const head = spawn("head", ["-1"], { stdio: ["pipe", "pipe", "pipe"] });
-    const childStdout = child.stdout;
-    const childStderr = child.stderr;
-    const headStdin = head.stdin;
-    const headStdout = head.stdout;
-
+    // A real pipeline, so head is the direct reader and the CLI sees EPIPE.
+    // PIPESTATUS keeps the CLI's status instead of head's.
+    const child = spawn(
+      "bash",
+      [
+        "-c",
+        'node "$1" normalize "$2" | head -1; exit "${PIPESTATUS[0]}"',
+        "bash",
+        binPath,
+        filePath,
+      ],
+      { stdio: ["ignore", "pipe", "pipe"] },
+    );
+    const stdout = child.stdout;
+    const stderr = child.stderr;
     const timer = setTimeout(() => {
       child.kill("SIGKILL");
-      head.kill("SIGKILL");
     }, 20_000);
-
-    childStdout.pipe(headStdin);
-    childStdout.on("error", () => {
-      // The reader may close the pipe before this process finishes writing.
-    });
-    headStdin.on("error", () => {
-      // head exits after one line and closes its stdin.
-    });
-    childStderr.setEncoding("utf8");
-    headStdout.setEncoding("utf8");
-    let err = "";
+    stdout.setEncoding("utf8");
+    stderr.setEncoding("utf8");
     let out = "";
-    childStderr.on("data", (chunk: string) => {
-      err += chunk;
-    });
-    headStdout.on("data", (chunk: string) => {
+    let err = "";
+    stdout.on("data", (chunk: string) => {
       out += chunk;
     });
-
-    let childCode: number | null = null;
-    let childClosed = false;
-    let headClosed = false;
-    const finish = (): void => {
-      if (!childClosed || !headClosed) {
-        return;
-      }
-      clearTimeout(timer);
-      resolve({ code: childCode, head: out, stderr: err });
-    };
-    child.on("error", reject);
-    head.on("error", reject);
-    child.on("close", (code) => {
-      childCode = code;
-      childClosed = true;
-      finish();
+    stderr.on("data", (chunk: string) => {
+      err += chunk;
     });
-    head.on("close", () => {
-      headClosed = true;
-      finish();
+    child.on("error", reject);
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      resolve({ code, head: out, stderr: err });
     });
   });
 }
