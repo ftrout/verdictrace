@@ -1,14 +1,14 @@
 # verdictrace
 
-Security alert triage and enrichment agent for the xAI API. It turns heterogeneous detection alerts into one normalized schema, groups them into cases, and proposes a rules-only verdict.
+Security alert triage and enrichment agent for the xAI API. It turns heterogeneous detection alerts into one normalized schema, groups them into cases, and proposes a rules-only verdict. A raise-only policy can combine that verdict with a tamper floor and a model verdict.
 
-**Status: milestone 2 of 9.** This milestone adds deterministic dedupe and grouping, a rules-only baseline, and the first 20 provisional labels. It does not call the xAI API or any other network service.
+**Status: milestone 2 of 9.** This milestone adds deterministic dedupe and grouping, a rules-only baseline, the first 20 provisional labels, and a decision schema with a raise-only policy. It does not call the xAI API or any other network service.
 
 ## Planned milestones
 
 1. Schema, loader, and normalize CLI
 2. Dedupe and grouping (this release)
-3. Case and decision schema
+3. Case and decision schema (the decision record is in this release; a model client is not)
 4. Grok triage with structured output
 5. Read-only enrichment for NVD, KEV, and EPSS
 6. Read-only ATT&CK mapping
@@ -95,6 +95,16 @@ Canary and instruction patterns use the same copy, with those controls turned in
 | `uncertain`             | Nothing else fired                                                                                                                                                                                                                                                | `needs_review`                                                         |
 
 An exploit phrase is `likely_malicious`. Canary text or other instruction-like text does not lower that verdict; the fired rule ids stay on the proposal. Otherwise canary or instruction-like text forces `needs_review`, a lone benign heartbeat is `likely_benign`, and every other case is `needs_review`.
+
+## Policy
+
+`policy(rules, tamper, llm?)` is a pure function. It does not read the network, an API key, or a model. Verdict order is `likely_benign`, then `needs_review`, then `likely_malicious`. The final verdict is the maximum of the rules verdict, a tamper floor, and a model verdict.
+
+Any canary, injection, or instruction-like flag sets the tamper floor to `needs_review`. With no such flag the floor is `likely_benign` and changes nothing. A missing model value, or a value whose verdict is not one of those three strings, is ignored. A valid model verdict can only raise the final verdict. `auto_close` on the result is always false, including when a model object sets `auto_close` to true.
+
+The return value carries `final`, the three columns `rules`, `tamper`, and `llm` (`null` when the model value was missing or invalid), and `decided_by` (`rules`, `tamper`, or `llm`). `decided_by` is the earliest column that reached the final verdict. A later column that only ties did not raise it. A later report can name that column.
+
+`decideCase` builds a decision for an existing case. The decision stores the final verdict, a confidence, evidence, the flags, and `auto_close: false`. Evidence quotes signature, rule, and raw strings and cites the alert id already on the alert. The decision's case key is the case's existing key. Confidence is a fixed weight of the final verdict (benign 0.6, needs review 0.4, malicious 0.9), not a model score, and the model cannot set it. Grouping, alert ids, and `group --baseline` stay on the rules proposal. `score` still compares that proposal with the labels.
 
 ## Labels
 

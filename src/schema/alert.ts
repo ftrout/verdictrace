@@ -12,8 +12,8 @@ export const provenanceSchema = z.strictObject({
 });
 
 // Grouping and the rules-only baseline live in src/group and src/baseline.
-// TODO(milestone 3): a decision schema will record triage disposition, confidence,
-// and rationale. A baseline proposal is not that decision and never closes a case.
+// The decision schema is src/schema/decision.ts. A baseline proposal is not that
+// decision and never closes a case. No model client is wired from this schema.
 export const alertSchema = z
   .strictObject({
     id: z.string().min(1),
