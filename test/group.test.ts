@@ -546,6 +546,35 @@ describe("group CLI", () => {
       expect(stderr.trim().split("\n")).toHaveLength(1);
       expect(stderr).toContain("0000-01-01T00:00:00.000Z");
       expect(stderr.toLowerCase()).toContain("reject");
+      expect(stderr.toLowerCase()).toContain("not clamped");
+
+      const aligned = capture();
+      expect(await runCli(["group", filePath, "--window", "15"], aligned.io)).toBe(0);
+      expect(aligned.stderr()).toBe("");
+
+      const modernPath = join(directory, "modern.jsonl");
+      await writeFile(
+        modernPath,
+        `${JSON.stringify({
+          id: "modern",
+          event_type: "alert",
+          timestamp: "2024-06-01T00:00:00.000Z",
+          alert: { signature: "SYNTHETIC ET INFO Lab Heartbeat", severity: 3 },
+        })}\n`,
+      );
+      const modern = capture();
+      expect(await runCli(["group", modernPath, "--window", "7"], modern.io)).toBe(0);
+      expect(modern.stdout()).toContain("2024-06-01T00:00:00.000Z");
+
+      const labelsPath = join(directory, "labels.jsonl");
+      await writeFile(labelsPath, "");
+      const scored = capture();
+      expect(
+        await runCli(["score", filePath, "--labels", labelsPath, "--window", "7"], scored.io),
+      ).toBe(1);
+      expect(scored.stdout()).toBe("");
+      expect(scored.stderr().trim().split("\n")).toHaveLength(1);
+      expect(scored.stderr().includes("ZodError")).toBe(false);
     } finally {
       await rm(directory, { recursive: true, force: true });
     }

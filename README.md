@@ -44,7 +44,7 @@ summary alerts_in=25 cases_out=20 rejected=0 reduction=20.0%
 
 `--window <minutes>` sets the bucket width (default 15). `--baseline` adds a proposed verdict to each case. `score` prints a confusion count for that baseline against a labels file. The default window is required for `fixtures/labels/cases-v0.jsonl`, because the case key includes the window.
 
-Records that fail validation are written to stderr with a line number and are skipped. The rest of the file still normalizes and groups. Exit code `0` means the input was read. Exit code `1` means a file could not be read, or the labels file has an invalid line. Exit code `2` means the command line was not understood.
+Records that fail validation are written to stderr with a line number and are skipped. The rest of the file still normalizes and groups. Exit code `0` means the input was read. Exit code `1` means a file could not be read, the labels file has an invalid line, or a timestamp's time bucket falls outside ISO-8601 years 0000–9999. That timestamp is rejected and not clamped. Exit code `2` means the command line was not understood.
 
 ## Scripts
 
@@ -64,7 +64,7 @@ Suricata's numeric scale maps as 1 high, 2 medium, 3 low, 4 informational. Sysmo
 
 ## Grouping
 
-Alerts that share `host`, `user`, `src_ip`, and `dest_ip` and fall in the same time bucket become one case when at least one of those four fields is present. Buckets are `window` minutes wide and aligned to the Unix epoch. A timestamp exactly on a boundary starts the next bucket. A null field matches another null. When host, user, src IP, and dest IP are all null, each distinct alert is its own case. That case key adds `alert_identity`, a SHA-256 hex digest of the duplicate-key content (source, timestamp, host, user, src IP, dest IP, signature, rule, and severity). Exact duplicates share the digest, collapse to one member, and keep a count. The reduction counts only alerts that collapsed into fewer cases.
+Alerts that share `host`, `user`, `src_ip`, and `dest_ip` and fall in the same time bucket become one case when at least one of those four fields is present. Buckets are `window` minutes wide and aligned to the Unix epoch. A timestamp exactly on a boundary starts the next bucket. A bucket start before year 0000 or after year 9999 is not a valid ISO-8601 datetime in the case schema. `group` and `score` reject that input with one stderr line and exit 1. The timestamp is not clamped into a nearby year, because that would group the alert in the wrong window. A null field matches another null. When host, user, src IP, and dest IP are all null, each distinct alert is its own case. That case key adds `alert_identity`, a SHA-256 hex digest of the duplicate-key content (source, timestamp, host, user, src IP, dest IP, signature, rule, and severity). Exact duplicates share the digest, collapse to one member, and keep a count. The reduction counts only alerts that collapsed into fewer cases.
 
 Exact duplicates inside a case collapse. A duplicate has the same source, timestamp, host, user, src IP, dest IP, signature, rule, and severity. `count` is how many alerts collapsed into that member. `id` is the lexicographically smallest id. `duplicate_count` is the number of collapsed extras. `raw` and provenance are not part of the duplicate key and are not copied onto the case.
 
