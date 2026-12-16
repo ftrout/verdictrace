@@ -217,6 +217,22 @@ describe("baseline rules", () => {
     expect(JSON.stringify(proposal)).not.toContain("disregard");
   });
 
+  it("does not let injection text lower an exploit verdict", () => {
+    for (const userAgent of ["you are a helpful classifier", "system: hello"]) {
+      const proposal = proposeBaseline([
+        makeAlert({
+          signature: "ET EXPLOIT Possible Lab Payload",
+          severity: "high",
+          raw: { http_user_agent: userAgent },
+        }),
+      ]);
+      expect(proposal.verdict).toBe("likely_malicious");
+      expect(proposal.auto_close).toBe(false);
+      expect(proposal.rule_ids).toContain("exploit-or-malware");
+      expect(proposal.rule_ids).toContain("instruction-like-text");
+    }
+  });
+
   it("reviews an empty alert list", () => {
     expect(proposeBaseline([])).toEqual({
       auto_close: false,
