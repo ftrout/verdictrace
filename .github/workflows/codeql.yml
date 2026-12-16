@@ -34,3 +34,8 @@ jobs:
 
       - name: Perform CodeQL analysis
         uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          # Code scanning is not enabled on this private repository, and this
+          # workflow does not change repository settings. Uploading SARIF fails
+          # the job until an owner turns that feature on. The queries still run.
+          upload: false
