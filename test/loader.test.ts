@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 
 import { describe, expect, it } from "vitest";
 
+import { groupAlerts } from "../src/group/cases.js";
 import { loadGeneratedAlerts } from "../src/load/generate.js";
 import { LoaderIoError, loadJsonl, loadJsonlFile } from "../src/load/jsonl.js";
 import { escapeControlChars, normalizeRawRecord, type LoadBatch } from "../src/load/normalize.js";
@@ -379,6 +380,82 @@ describe("loader", () => {
     } finally {
       await rm(directory, { recursive: true, force: true });
     }
+  });
+});
+
+describe("fallback alert ids", () => {
+  it("does not collide and stays stable when a blank line is inserted", () => {
+    const suricata = (signature: string, timestamp: string, flowId: number): string =>
+      JSON.stringify({
+        event_type: "alert",
+        timestamp,
+        flow_id: flowId,
+        alert: { signature, severity: 1 },
+      });
+    const sysmon = (rule: string, timestamp: string): string =>
+      JSON.stringify({
+        EventID: 1,
+        UtcTime: timestamp,
+        Computer: "wrk-lab-02.example.test",
+        RuleName: rule,
+        EventRecordID: 99,
+      });
+    const noNative = JSON.stringify({
+      event_type: "alert",
+      timestamp: "2024-06-01T00:08:00.000Z",
+      alert: { signature: "SYNTHETIC ET INFO Lab Marker", severity: 3 },
+    });
+    const explicit = JSON.stringify({
+      id: "keep-me",
+      event_type: "alert",
+      timestamp: "2024-06-01T00:09:00.000Z",
+      alert: { signature: "SYNTHETIC ET INFO Lab Heartbeat", severity: 3 },
+    });
+    const duplicateLine = suricata(
+      "SYNTHETIC ET POLICY Lab DNS Beacon",
+      "2024-06-01T00:10:00.000Z",
+      4242,
+    );
+
+    const body = [
+      suricata("SYNTHETIC ET EXPLOIT Lab One", "2024-06-01T00:01:00.000Z", 4242),
+      suricata("SYNTHETIC ET EXPLOIT Lab Two", "2024-06-01T00:02:00.000Z", 4242),
+      sysmon("technique_id=T1059,technique_name=One", "2024-06-01T00:03:00.000Z"),
+      sysmon("technique_id=T1059,technique_name=Two", "2024-06-01T00:04:00.000Z"),
+      sysmon("technique_id=T1021,technique_name=Three", "2024-06-01T00:05:00.000Z"),
+      suricata("SYNTHETIC ET INFO Lab Heartbeat", "2024-06-01T00:06:00.000Z", 42),
+      noNative,
+      explicit,
+      "",
+    ].join("\n");
+
+    const batch = loadJsonl(body, "repro.jsonl");
+    expect(batch.rejected).toEqual([]);
+    const ids = batch.alerts.map((alert) => alert.id);
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(ids).not.toContain("suricata:4242");
+    expect(ids).not.toContain("sysmon:99");
+    expect(ids.filter((id) => id.startsWith("suricata:sha256:"))).toHaveLength(3);
+    expect(ids.filter((id) => id.startsWith("sysmon:sha256:"))).toHaveLength(3);
+    expect(ids).toContain("suricata:42");
+    expect(ids).toContain("keep-me");
+    for (const id of ids.filter((candidate) => candidate.includes(":sha256:"))) {
+      expect(id).toMatch(/^(?:suricata|sysmon):sha256:[0-9a-f]{32}$/);
+    }
+
+    const fallback = batch.alerts.find(
+      (alert) => alert.signature === "SYNTHETIC ET INFO Lab Marker",
+    );
+    const shifted = loadJsonl(`\n\n${noNative}\n`, "repro.jsonl");
+    expect(shifted.rejected).toEqual([]);
+    expect(shifted.alerts[0]?.provenance.line).toBe(3);
+    expect(shifted.alerts[0]?.id).toBe(fallback?.id);
+
+    const duplicates = loadJsonl(`${duplicateLine}\n${duplicateLine}\n`, "dup.jsonl");
+    const grouped = groupAlerts(duplicates.alerts);
+    expect(grouped).toHaveLength(1);
+    expect(grouped[0]?.view.duplicate_count).toBe(1);
+    expect(grouped[0]?.view.members).toHaveLength(1);
   });
 });
 

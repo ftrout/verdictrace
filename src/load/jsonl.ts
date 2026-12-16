@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import {
   escapeControlChars,
   normalizeRawRecord,
+  stabilizeAlertIds,
   type LoadBatch,
   type RejectedRecord,
 } from "./normalize.js";
@@ -69,7 +70,7 @@ export function loadJsonl(text: string, sourceFile: string): LoadBatch {
     });
   }
 
-  return { alerts, rejected };
+  return { alerts: stabilizeAlertIds(alerts), rejected };
 }
 
 export async function readUtf8File(filePath: string): Promise<string> {

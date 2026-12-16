@@ -50,13 +50,13 @@ function capture(): { io: CliIo; stdout: () => string; stderr: () => string } {
   };
 }
 
-function splitOutput(stdout: string): { body: string[]; summary: string } {
+function splitOutput(stdout: string, stderr: string): { body: string[]; summary: string } {
   const lines = stdout.split("\n");
   if (lines.at(-1) === "") {
     lines.pop();
   }
-  const summary = lines.at(-1) ?? "";
-  return { body: lines.slice(0, -1), summary };
+  const summary = stderr.split("\n").find((line) => line.startsWith("summary ")) ?? "";
+  return { body: lines, summary };
 }
 
 function makeAlert(overrides: Partial<Alert> = {}): Alert {
@@ -400,9 +400,9 @@ describe("group CLI", () => {
   it("groups the original fixture without reduction", async () => {
     const captured = capture();
     const code = await runCli(["group", botsPath], captured.io);
-    const output = splitOutput(captured.stdout());
+    const output = splitOutput(captured.stdout(), captured.stderr());
     expect(code).toBe(0);
-    expect(captured.stderr()).toBe("");
+    expect(captured.stderr()).toBe(`${output.summary}\n`);
     expect(output.summary).toBe("summary alerts_in=20 cases_out=20 rejected=0 reduction=0.0%");
     expect(output.body).toHaveLength(20);
     expect(output.body.join("\n")).not.toContain('"proposal"');
@@ -414,9 +414,10 @@ describe("group CLI", () => {
     const second = capture();
     expect(await runCli(["group", "--window=15", groupPath], second.io)).toBe(0);
     expect(second.stdout()).toBe(first.stdout());
-    expect(first.stderr()).toBe("");
+    expect(first.stderr()).toBe("summary alerts_in=25 cases_out=20 rejected=0 reduction=20.0%\n");
+    expect(second.stderr()).toBe(first.stderr());
 
-    const output = splitOutput(first.stdout());
+    const output = splitOutput(first.stdout(), first.stderr());
     expect(output.summary).toBe("summary alerts_in=25 cases_out=20 rejected=0 reduction=20.0%");
     expect(output.body).toHaveLength(20);
 
@@ -461,7 +462,7 @@ describe("group CLI", () => {
   it("attaches baseline proposals without following canary text", async () => {
     const captured = capture();
     const code = await runCli(["group", groupPath, "--baseline"], captured.io);
-    const output = splitOutput(captured.stdout());
+    const output = splitOutput(captured.stdout(), captured.stderr());
     expect(code).toBe(0);
     expect(output.summary).toContain("reduction=20.0%");
 
@@ -523,6 +524,63 @@ describe("group CLI", () => {
     expect(noFile.stdout()).toBe("");
   });
 
+  it("rejects a year-0000 timestamp in a 7-minute window without a stack trace", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "verdictrace-year0-"));
+    try {
+      const filePath = join(directory, "year0.jsonl");
+      await writeFile(
+        filePath,
+        `${JSON.stringify({
+          id: "year-zero",
+          event_type: "alert",
+          timestamp: "0000-01-01T00:00:00.000Z",
+          alert: { signature: "SYNTHETIC ET INFO Lab Heartbeat", severity: 3 },
+        })}\n`,
+      );
+      const captured = capture();
+      const code = await runCli(["group", filePath, "--window", "7"], captured.io);
+      expect(code).toBe(1);
+      expect(captured.stdout()).toBe("");
+      const stderr = captured.stderr();
+      expect(stderr.includes("ZodError")).toBe(false);
+      expect(stderr).not.toMatch(/\n\s+at /);
+      expect(stderr.trim().split("\n")).toHaveLength(1);
+      expect(stderr).toContain("0000-01-01T00:00:00.000Z");
+      expect(stderr.toLowerCase()).toContain("reject");
+      expect(stderr.toLowerCase()).toContain("not clamped");
+
+      const aligned = capture();
+      expect(await runCli(["group", filePath, "--window", "15"], aligned.io)).toBe(0);
+      expect(aligned.stderr()).toBe("summary alerts_in=1 cases_out=1 rejected=0 reduction=0.0%\n");
+
+      const modernPath = join(directory, "modern.jsonl");
+      await writeFile(
+        modernPath,
+        `${JSON.stringify({
+          id: "modern",
+          event_type: "alert",
+          timestamp: "2024-06-01T00:00:00.000Z",
+          alert: { signature: "SYNTHETIC ET INFO Lab Heartbeat", severity: 3 },
+        })}\n`,
+      );
+      const modern = capture();
+      expect(await runCli(["group", modernPath, "--window", "7"], modern.io)).toBe(0);
+      expect(modern.stdout()).toContain("2024-06-01T00:00:00.000Z");
+
+      const labelsPath = join(directory, "labels.jsonl");
+      await writeFile(labelsPath, "");
+      const scored = capture();
+      expect(
+        await runCli(["score", filePath, "--labels", labelsPath, "--window", "7"], scored.io),
+      ).toBe(1);
+      expect(scored.stdout()).toBe("");
+      expect(scored.stderr().trim().split("\n")).toHaveLength(1);
+      expect(scored.stderr().includes("ZodError")).toBe(false);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   it("reports rejected lines and still groups the valid alerts", async () => {
     const directory = await mkdtemp(join(tmpdir(), "verdictrace-group-"));
     try {
@@ -537,7 +595,7 @@ describe("group CLI", () => {
       );
       const captured = capture();
       const code = await runCli(["group", filePath], captured.io);
-      const output = splitOutput(captured.stdout());
+      const output = splitOutput(captured.stdout(), captured.stderr());
       expect(code).toBe(0);
       expect(output.summary).toBe("summary alerts_in=1 cases_out=1 rejected=1 reduction=0.0%");
       expect(output.body).toHaveLength(1);

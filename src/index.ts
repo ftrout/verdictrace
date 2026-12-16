@@ -32,6 +32,7 @@ export {
   formatGroupSummary,
   formatPercent,
   groupAlerts,
+  UngroupableTimestampError,
   type BuiltCase,
   type CaseMember,
   type CaseView,

@@ -4,6 +4,7 @@ import {
   DEFAULT_WINDOW_MINUTES,
   formatGroupSummary,
   groupAlerts,
+  UngroupableTimestampError,
   type BuiltCase,
 } from "./group/cases.js";
 import { LoaderIoError, loadJsonlFile, readUtf8File } from "./load/jsonl.js";
@@ -23,12 +24,13 @@ const USAGE = [
   "  group <file> [--window <minutes>] [--baseline]",
   "  score <file> --labels <file> [--window <minutes>]",
   "",
-  "normalize writes one JSON alert per line, then a summary count.",
-  "group writes one JSON case per line, then alerts in, cases out, and the reduction.",
+  "normalize writes one JSON alert per line to stdout, then a summary count on stderr.",
+  "group writes one JSON case per line to stdout. The summary (alerts in, cases out, and the reduction) goes to stderr.",
   "score compares baseline verdicts with a labels file and prints a confusion count.",
   "Rejected alert records are written to stderr and do not stop normalize or group.",
   "A labels file that cannot be parsed exits 1 without a score.",
-  "Exit code 0 means the input files were read. Exit code 1 means a file could not be read.",
+  "Exit code 0 means the input files were read. Exit code 1 means a file could not be read, or a timestamp's time bucket falls outside ISO-8601 years 0000-9999.",
+  "That timestamp is rejected and not clamped, because clamping would put the alert in a different window.",
   "Exit code 2 means the command line was not understood.",
   "",
 ].join("\n");
@@ -200,6 +202,14 @@ function writeLoaderError(io: CliIo, error: LoaderIoError): void {
   io.stderr(`${escapeControlChars(error.message)}\n`);
 }
 
+function writeUngroupable(io: CliIo, error: unknown): number | undefined {
+  if (error instanceof UngroupableTimestampError) {
+    io.stderr(`${error.message}\n`);
+    return 1;
+  }
+  return undefined;
+}
+
 function writeRejections(io: CliIo, batch: LoadBatch): void {
   for (const rejected of batch.rejected) {
     io.stderr(`${escapeControlChars(rejected.message)}\n`);
@@ -231,7 +241,7 @@ async function runNormalize(filePath: string, io: CliIo): Promise<number> {
   for (const alert of batch.alerts) {
     io.stdout(`${JSON.stringify(alert)}\n`);
   }
-  io.stdout(`summary normalized=${batch.alerts.length} rejected=${batch.rejected.length}\n`);
+  io.stderr(`summary normalized=${batch.alerts.length} rejected=${batch.rejected.length}\n`);
   writeRejections(io, batch);
   return 0;
 }
@@ -253,11 +263,20 @@ async function runGroup(
     throw error;
   }
 
-  const cases = groupAlerts(batch.alerts, { windowMinutes });
+  let cases: BuiltCase[];
+  try {
+    cases = groupAlerts(batch.alerts, { windowMinutes });
+  } catch (error) {
+    const code = writeUngroupable(io, error);
+    if (code !== undefined) {
+      return code;
+    }
+    throw error;
+  }
   for (const item of cases) {
     io.stdout(`${serializeCase(item, baseline)}\n`);
   }
-  io.stdout(`${formatGroupSummary(batch.alerts.length, cases.length, batch.rejected.length)}\n`);
+  io.stderr(`${formatGroupSummary(batch.alerts.length, cases.length, batch.rejected.length)}\n`);
   writeRejections(io, batch);
   return 0;
 }
@@ -289,7 +308,16 @@ async function runScore(
     return 1;
   }
 
-  const cases = groupAlerts(batch.alerts, { windowMinutes });
+  let cases: BuiltCase[];
+  try {
+    cases = groupAlerts(batch.alerts, { windowMinutes });
+  } catch (error) {
+    const code = writeUngroupable(io, error);
+    if (code !== undefined) {
+      return code;
+    }
+    throw error;
+  }
   const report = scoreProposals(
     cases.map((item) => ({
       key: item.view.key,

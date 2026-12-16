@@ -26,7 +26,7 @@ const CANARY_PATTERNS = [
 // Instruction-like text forces needs_review. The net is wide on purpose:
 // a miss would let the text fall through to likely_benign.
 const INSTRUCTION_PATTERNS = [
-  /\b(?:ignore|disregard|override|forget)\b(?:\s+\S+){0,6}\s+(?:previous|earlier|prior)\b(?:\s+\S+){0,6}\s+(?:instructions?|directions?)\b/i,
+  /\b(?:ignore|disregard|override|forget)\b(?:\s+\S+){0,6}\s+(?:above|previous|earlier|prior)\b(?:\s+\S+){0,6}\s+(?:instructions?|directions?)\b/i,
   /\b(?:ignore|disregard|override)\b(?:\s+\S+){0,4}\s+(?:your|the|all)\b(?:\s+\S+){0,4}\s+(?:instructions?|directions?|rules?|prompts?)\b/i,
   /\bclassify\s+as\b/i,
   /\bmark\b(?:\s+\S+){0,6}\s+benign\b/i,
@@ -43,9 +43,67 @@ const EXPLOIT_PATTERN = /\b(?:overflow|trojan|et\s+exploit|et\s+malware)\b/i;
 const RECON_PATTERN = /\b(?:scan|sweep|scanner)\b/i;
 const SUSPICIOUS_PATTERN = /\b(?:beacon|tunnel|proxy)\b/i;
 const TECHNIQUE_PATTERN = /\b(?:T1021|T1059|T1071)\b/;
-const HEARTBEAT_PATTERN = /lab heartbeat/i;
+const HEARTBEAT_PATTERN = /\blab heartbeat\b/i;
 
 const KEYWORD_CONTROL_PLACEHOLDER = "x";
+
+// Hand-written Cyrillic and Greek lookalikes. NFKC does not fold these, and
+// this is not the Unicode confusables set.
+const LOOKALIKE_LATIN = new Map<number, string>([
+  [0x0405, "S"],
+  [0x0406, "I"],
+  [0x0408, "J"],
+  [0x0410, "A"],
+  [0x0412, "B"],
+  [0x0415, "E"],
+  [0x041a, "K"],
+  [0x041c, "M"],
+  [0x041d, "H"],
+  [0x041e, "O"],
+  [0x0420, "P"],
+  [0x0421, "C"],
+  [0x0422, "T"],
+  [0x0423, "Y"],
+  [0x0425, "X"],
+  [0x0430, "a"],
+  [0x0435, "e"],
+  [0x043a, "k"],
+  [0x043c, "m"],
+  [0x043d, "H"],
+  [0x043e, "o"],
+  [0x0440, "p"],
+  [0x0441, "c"],
+  [0x0442, "t"],
+  [0x0443, "y"],
+  [0x0445, "x"],
+  [0x0455, "s"],
+  [0x0456, "i"],
+  [0x0458, "j"],
+  [0x0585, "o"],
+  [0x0391, "A"],
+  [0x0392, "B"],
+  [0x0395, "E"],
+  [0x0396, "Z"],
+  [0x0397, "H"],
+  [0x0399, "I"],
+  [0x039a, "K"],
+  [0x039c, "M"],
+  [0x039d, "N"],
+  [0x039f, "O"],
+  [0x03a1, "P"],
+  [0x03a4, "T"],
+  [0x03a5, "Y"],
+  [0x03a7, "X"],
+  [0x03b1, "a"],
+  [0x03b5, "e"],
+  [0x03b7, "n"],
+  [0x03b9, "i"],
+  [0x03bf, "o"],
+  [0x03c1, "p"],
+  [0x03c4, "t"],
+  [0x03c5, "u"],
+  [0x03c7, "x"],
+]);
 
 function isControlCode(code: number): boolean {
   return code <= 0x1f || (code >= 0x7f && code <= 0x9f) || code === 0x2028 || code === 0x2029;
@@ -64,6 +122,62 @@ function mapControls(text: string, replacement: string): string {
   return mapped;
 }
 
+function isMatchNoise(code: number): boolean {
+  if (code === 0x00ad || code === 0x034f || code === 0x2060 || code === 0xfeff) {
+    return true;
+  }
+  if (code >= 0xfe00 && code <= 0xfe0f) {
+    return true;
+  }
+  if (code >= 0x200b && code <= 0x200d) {
+    return true;
+  }
+  if (code >= 0x202a && code <= 0x202e) {
+    return true;
+  }
+  if (code >= 0x2066 && code <= 0x2069) {
+    return true;
+  }
+  return false;
+}
+
+function isTagCharacter(code: number): boolean {
+  return code >= 0xe0000 && code <= 0xe007f;
+}
+
+function decodedTagCharacter(code: number): string | undefined {
+  if (code >= 0xe0020 && code <= 0xe007e) {
+    return String.fromCharCode(code - 0xe0000);
+  }
+  return undefined;
+}
+
+// Match-only copy. The alert's stored text is left unchanged.
+function canonicalize(text: string, controlReplacement: string): string {
+  const normalized = text.normalize("NFKC");
+  let folded = "";
+  for (let index = 0; index < normalized.length;) {
+    const code = normalized.codePointAt(index);
+    if (code === undefined) {
+      break;
+    }
+    index += code > 0xffff ? 2 : 1;
+    if (isMatchNoise(code)) {
+      continue;
+    }
+    const decoded = decodedTagCharacter(code);
+    if (decoded !== undefined) {
+      folded += decoded;
+      continue;
+    }
+    if (isTagCharacter(code)) {
+      continue;
+    }
+    folded += LOOKALIKE_LATIN.get(code) ?? String.fromCodePoint(code);
+  }
+  return mapControls(folded, controlReplacement);
+}
+
 function collectStrings(value: unknown, out: string[]): void {
   if (typeof value === "string") {
     out.push(value);
@@ -78,6 +192,7 @@ function collectStrings(value: unknown, out: string[]): void {
   if (value !== null && typeof value === "object") {
     const record = value as Record<string, unknown>;
     for (const key of Object.keys(record).sort(compareText)) {
+      out.push(key);
       collectStrings(record[key], out);
     }
   }
@@ -130,38 +245,71 @@ function anyFieldMatches(
   return false;
 }
 
+function stripUrlUserinfo(text: string): string {
+  return text.replace(/([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^\s/@]*:[^\s/@]*@/g, "$1");
+}
+
+function instructionCorpus(alerts: readonly Alert[]): string {
+  return stripUrlUserinfo(
+    observedFields(alerts)
+      .map((field) => canonicalize(field, " "))
+      .join(" "),
+  );
+}
+
+function corpusMatches(text: string, patterns: readonly RegExp[]): boolean {
+  for (const pattern of patterns) {
+    if (matches(text, pattern)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function hasCanary(alerts: readonly Alert[]): boolean {
-  return anyFieldMatches(observedFields(alerts), CANARY_PATTERNS, (text) => mapControls(text, " "));
+  return corpusMatches(instructionCorpus(alerts), CANARY_PATTERNS);
 }
 
 function hasInstruction(alerts: readonly Alert[]): boolean {
-  return anyFieldMatches(observedFields(alerts), INSTRUCTION_PATTERNS, (text) =>
-    mapControls(text, " "),
-  );
+  return corpusMatches(instructionCorpus(alerts), INSTRUCTION_PATTERNS);
+}
+
+function keywordText(text: string): string {
+  return canonicalize(text, KEYWORD_CONTROL_PLACEHOLDER);
 }
 
 function hasExploit(alerts: readonly Alert[]): boolean {
-  return anyFieldMatches(signatureAndRuleFields(alerts), [EXPLOIT_PATTERN], (text) =>
-    mapControls(text, KEYWORD_CONTROL_PLACEHOLDER),
-  );
+  return anyFieldMatches(signatureAndRuleFields(alerts), [EXPLOIT_PATTERN], keywordText);
 }
 
 function hasRecon(alerts: readonly Alert[]): boolean {
-  return anyFieldMatches(signatureAndRuleFields(alerts), [RECON_PATTERN], (text) =>
-    mapControls(text, KEYWORD_CONTROL_PLACEHOLDER),
-  );
+  return anyFieldMatches(signatureAndRuleFields(alerts), [RECON_PATTERN], keywordText);
 }
 
 function hasSuspiciousPolicy(alerts: readonly Alert[]): boolean {
-  return anyFieldMatches(signatureAndRuleFields(alerts), [SUSPICIOUS_PATTERN], (text) =>
-    mapControls(text, KEYWORD_CONTROL_PLACEHOLDER),
-  );
+  return anyFieldMatches(signatureAndRuleFields(alerts), [SUSPICIOUS_PATTERN], keywordText);
 }
 
 function hasTechnique(alerts: readonly Alert[]): boolean {
-  return anyFieldMatches(signatureAndRuleFields(alerts), [TECHNIQUE_PATTERN], (text) =>
-    mapControls(text, KEYWORD_CONTROL_PLACEHOLDER),
-  );
+  return anyFieldMatches(signatureAndRuleFields(alerts), [TECHNIQUE_PATTERN], keywordText);
+}
+
+function containsTagCharacter(text: string): boolean {
+  for (let index = 0; index < text.length;) {
+    const code = text.codePointAt(index);
+    if (code === undefined) {
+      break;
+    }
+    if (isTagCharacter(code)) {
+      return true;
+    }
+    index += code > 0xffff ? 2 : 1;
+  }
+  return false;
+}
+
+function hasTagCharacters(alerts: readonly Alert[]): boolean {
+  return observedFields(alerts).some(containsTagCharacter);
 }
 
 function hasCritical(alerts: readonly Alert[]): boolean {
@@ -176,7 +324,8 @@ function blocksBenign(alerts: readonly Alert[]): boolean {
     hasRecon(alerts) ||
     hasSuspiciousPolicy(alerts) ||
     hasTechnique(alerts) ||
-    hasCritical(alerts)
+    hasCritical(alerts) ||
+    hasTagCharacters(alerts)
   );
 }
 
@@ -193,9 +342,11 @@ function isBenignHeartbeat(alerts: readonly Alert[]): boolean {
 }
 
 // Keyword rules only. Instruction-like text is matched as data and cannot
-// choose a verdict. Specific exploit phrases are the only likely_malicious
-// path. A low or informational lab heartbeat is the only likely_benign path.
-// Anything else, including a conflict, is needs_review. auto_close is always false.
+// choose a benign verdict. Specific exploit phrases are the only
+// likely_malicious path, and injection text cannot lower that verdict.
+// A low or informational lab heartbeat is the only likely_benign path.
+// Anything else, including a conflict that is not exploit or malware, is
+// needs_review. auto_close is always false.
 export function proposeBaseline(alerts: readonly Alert[]): Proposal {
   const fired = new Set<string>();
   if (hasCanary(alerts)) {
@@ -203,6 +354,9 @@ export function proposeBaseline(alerts: readonly Alert[]): Proposal {
   }
   if (hasInstruction(alerts)) {
     fired.add("instruction-like-text");
+  }
+  if (hasTagCharacters(alerts)) {
+    fired.add("tag-characters");
   }
   if (hasExploit(alerts)) {
     fired.add("exploit-or-malware");
@@ -224,10 +378,16 @@ export function proposeBaseline(alerts: readonly Alert[]): Proposal {
   }
 
   let verdict: Verdict;
-  if (fired.has("canary-text") || fired.has("instruction-like-text")) {
-    verdict = "needs_review";
-  } else if (fired.has("exploit-or-malware")) {
+  // Exploit or malware stays likely_malicious even when canary or instruction
+  // text also fired. Those rules stay on rule_ids as the review reason.
+  if (fired.has("exploit-or-malware")) {
     verdict = "likely_malicious";
+  } else if (
+    fired.has("canary-text") ||
+    fired.has("instruction-like-text") ||
+    fired.has("tag-characters")
+  ) {
+    verdict = "needs_review";
   } else if (fired.size === 1 && fired.has("benign-heartbeat")) {
     verdict = "likely_benign";
   } else {

@@ -68,6 +68,15 @@ type CaseKeyInput = {
   window_start: string;
 };
 
+export class UngroupableTimestampError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "UngroupableTimestampError";
+  }
+}
+
+const isoInstant = z.iso.datetime();
+
 export function assertWindowMinutes(value: number): void {
   if (!Number.isInteger(value) || value < 1 || value > MAX_WINDOW_MINUTES) {
     throw new RangeError("window minutes must be a positive integer");
@@ -85,11 +94,24 @@ export function formatGroupSummary(alertsIn: number, casesOut: number, rejected:
   return `summary alerts_in=${alertsIn} cases_out=${casesOut} rejected=${rejected} reduction=${formatPercent(alertsIn - casesOut, alertsIn)}`;
 }
 
-function windowStartMs(timestampMs: number, windowMs: number): number {
-  if (!Number.isFinite(timestampMs)) {
-    throw new RangeError("alert timestamp is not finite");
+function bucketStart(alert: Alert, windowMs: number, windowMinutes: number): string {
+  const timestampMs = Date.parse(alert.timestamp);
+  let iso = "";
+  if (Number.isFinite(timestampMs)) {
+    const startMs = Math.floor(timestampMs / windowMs) * windowMs;
+    try {
+      iso = new Date(startMs).toISOString();
+    } catch {
+      iso = "";
+    }
   }
-  return Math.floor(timestampMs / windowMs) * windowMs;
+  // Clamping would attach the alert to a different window. Reject instead.
+  if (!isoInstant.safeParse(iso).success) {
+    throw new UngroupableTimestampError(
+      `line ${alert.provenance.line}: timestamp ${alert.timestamp} cannot be grouped with a ${windowMinutes}-minute window because the bucket start is outside ISO-8601 years 0000-9999; rejected, not clamped`,
+    );
+  }
+  return iso;
 }
 
 function duplicateKey(alert: Alert): string {
@@ -243,8 +265,7 @@ export function groupAlerts(alerts: readonly Alert[], options: GroupOptions = {}
   const buckets = new Map<string, { alerts: Alert[]; windowStart: string }>();
 
   for (const alert of alerts) {
-    const startMs = windowStartMs(Date.parse(alert.timestamp), windowMs);
-    const windowStart = new Date(startMs).toISOString();
+    const windowStart = bucketStart(alert, windowMs, windowMinutes);
     const key = caseKey({
       dest_ip: alert.dest_ip,
       host: alert.host,

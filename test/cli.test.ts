@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -35,24 +36,24 @@ function capture(): { io: CliIo; stdout: () => string; stderr: () => string } {
   };
 }
 
-function splitOutput(stdout: string): { body: string[]; summary: string } {
+function splitOutput(stdout: string, stderr: string): { body: string[]; summary: string } {
   const lines = stdout.split("\n");
   if (lines.at(-1) === "") {
     lines.pop();
   }
-  const summary = lines.at(-1) ?? "";
-  return { body: lines.slice(0, -1), summary };
+  const summary = stderr.split("\n").find((line) => line.startsWith("summary ")) ?? "";
+  return { body: lines, summary };
 }
 
 describe("normalize CLI", () => {
   it("prints fixture alerts as JSON lines plus a summary count", async () => {
     const captured = capture();
     const code = await runCli(["normalize", fixturePath], captured.io);
-    const output = splitOutput(captured.stdout());
+    const output = splitOutput(captured.stdout(), captured.stderr());
 
     expect(code).toBe(0);
-    expect(captured.stderr()).toBe("");
     expect(output.summary).toBe("summary normalized=20 rejected=0");
+    expect(captured.stderr()).toBe(`${output.summary}\n`);
     expect(output.body).toHaveLength(20);
 
     const alerts = output.body.map((line) => {
@@ -82,7 +83,7 @@ describe("normalize CLI", () => {
 
       const captured = capture();
       const code = await runCli(["normalize", filePath], captured.io);
-      const output = splitOutput(captured.stdout());
+      const output = splitOutput(captured.stdout(), captured.stderr());
 
       expect(code).toBe(0);
       expect(output.summary).toBe("summary normalized=2 rejected=1");
@@ -102,7 +103,8 @@ describe("normalize CLI", () => {
       const captured = capture();
       const code = await runCli(["normalize", filePath], captured.io);
       expect(code).toBe(0);
-      expect(captured.stdout()).toBe("summary normalized=0 rejected=1\n");
+      expect(captured.stdout()).toBe("");
+      expect(captured.stderr()).toContain("summary normalized=0 rejected=1");
       expect(captured.stderr()).toContain("line 1: record must be a JSON object");
     } finally {
       await rm(directory, { recursive: true, force: true });
@@ -117,8 +119,8 @@ describe("normalize CLI", () => {
       const captured = capture();
       const code = await runCli(["normalize", filePath], captured.io);
       expect(code).toBe(0);
-      expect(captured.stdout()).toBe("summary normalized=0 rejected=0\n");
-      expect(captured.stderr()).toBe("");
+      expect(captured.stdout()).toBe("");
+      expect(captured.stderr()).toBe("summary normalized=0 rejected=0\n");
     } finally {
       await rm(directory, { recursive: true, force: true });
     }
@@ -168,10 +170,14 @@ describe("normalize CLI", () => {
       const code = await runCli(["normalize", filePath], captured.io);
       const stderr = captured.stderr();
       const bytes = Buffer.from(stderr, "utf8");
-      const echoed = /^line 1: unrecognized severity: (.*)\n$/.exec(stderr)?.[1] ?? "";
+      const rejection = stderr
+        .split("\n")
+        .find((line) => line.startsWith("line 1: unrecognized severity:"));
+      const echoed = /^line 1: unrecognized severity: (.*)$/.exec(rejection ?? "")?.[1] ?? "";
 
       expect(code).toBe(0);
-      expect(captured.stdout()).toBe("summary normalized=0 rejected=1\n");
+      expect(captured.stdout()).toBe("");
+      expect(stderr).toContain("summary normalized=0 rejected=1\n");
       expect(echoed).toContain("\\u001b");
       expect(echoed).toContain("\\u000a");
       expect(echoed).toContain("\\u007f");
@@ -179,7 +185,7 @@ describe("normalize CLI", () => {
       expect(echoed).toContain("\\u009f");
       expect(echoed.endsWith("...")).toBe(true);
       expect(echoed.length).toBeLessThanOrEqual(80);
-      expect(bytes.filter((byte) => byte === 0x0a)).toHaveLength(1);
+      expect(bytes.filter((byte) => byte === 0x0a)).toHaveLength(2);
       for (const byte of bytes) {
         if (byte === 0x0a) {
           continue;
@@ -215,6 +221,33 @@ describe("normalize CLI", () => {
       expect(stderr.includes(raw)).toBe(false);
     }
     expect(Buffer.from(stderr, "utf8").filter((byte) => byte === 0x0a)).toHaveLength(1);
+  });
+
+  it("prints JSONL on stdout so jq can read normalize and group", async () => {
+    const normalized = capture();
+    expect(await runCli(["normalize", fixturePath], normalized.io)).toBe(0);
+    expect(normalized.stdout().includes("summary ")).toBe(false);
+    expect(normalized.stderr()).toContain("summary normalized=20 rejected=0");
+    const normalizeJq = spawnSync("jq", ["-c", "."], {
+      input: normalized.stdout(),
+      encoding: "utf8",
+    });
+    expect(normalizeJq.status).toBe(0);
+
+    const grouped = capture();
+    expect(await runCli(["group", fixturePath], grouped.io)).toBe(0);
+    expect(grouped.stdout().includes("summary ")).toBe(false);
+    expect(grouped.stderr()).toContain("summary alerts_in=20 cases_out=20");
+    const lines = grouped
+      .stdout()
+      .split("\n")
+      .filter((line) => line.length > 0);
+    expect(lines.length).toBeGreaterThan(0);
+    for (const line of lines) {
+      JSON.parse(line);
+    }
+    const groupJq = spawnSync("jq", ["-c", "."], { input: grouped.stdout(), encoding: "utf8" });
+    expect(groupJq.status).toBe(0);
   });
 
   it("prints usage and returns 0 for help", async () => {
