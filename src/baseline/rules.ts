@@ -134,7 +134,18 @@ function isMatchNoise(code: number): boolean {
   if (code >= 0x2066 && code <= 0x2069) {
     return true;
   }
+  return false;
+}
+
+function isTagCharacter(code: number): boolean {
   return code >= 0xe0000 && code <= 0xe007f;
+}
+
+function decodedTagCharacter(code: number): string | undefined {
+  if (code >= 0xe0020 && code <= 0xe007e) {
+    return String.fromCharCode(code - 0xe0000);
+  }
+  return undefined;
 }
 
 // Match-only copy. The alert's stored text is left unchanged.
@@ -148,6 +159,14 @@ function canonicalize(text: string, controlReplacement: string): string {
     }
     index += code > 0xffff ? 2 : 1;
     if (isMatchNoise(code)) {
+      continue;
+    }
+    const decoded = decodedTagCharacter(code);
+    if (decoded !== undefined) {
+      folded += decoded;
+      continue;
+    }
+    if (isTagCharacter(code)) {
       continue;
     }
     folded += LOOKALIKE_LATIN.get(code) ?? String.fromCodePoint(code);
@@ -271,6 +290,24 @@ function hasTechnique(alerts: readonly Alert[]): boolean {
   return anyFieldMatches(signatureAndRuleFields(alerts), [TECHNIQUE_PATTERN], keywordText);
 }
 
+function containsTagCharacter(text: string): boolean {
+  for (let index = 0; index < text.length;) {
+    const code = text.codePointAt(index);
+    if (code === undefined) {
+      break;
+    }
+    if (isTagCharacter(code)) {
+      return true;
+    }
+    index += code > 0xffff ? 2 : 1;
+  }
+  return false;
+}
+
+function hasTagCharacters(alerts: readonly Alert[]): boolean {
+  return observedFields(alerts).some(containsTagCharacter);
+}
+
 function hasCritical(alerts: readonly Alert[]): boolean {
   return alerts.some((alert) => alert.severity === "critical");
 }
@@ -283,7 +320,8 @@ function blocksBenign(alerts: readonly Alert[]): boolean {
     hasRecon(alerts) ||
     hasSuspiciousPolicy(alerts) ||
     hasTechnique(alerts) ||
-    hasCritical(alerts)
+    hasCritical(alerts) ||
+    hasTagCharacters(alerts)
   );
 }
 
@@ -313,6 +351,9 @@ export function proposeBaseline(alerts: readonly Alert[]): Proposal {
   if (hasInstruction(alerts)) {
     fired.add("instruction-like-text");
   }
+  if (hasTagCharacters(alerts)) {
+    fired.add("tag-characters");
+  }
   if (hasExploit(alerts)) {
     fired.add("exploit-or-malware");
   }
@@ -337,7 +378,11 @@ export function proposeBaseline(alerts: readonly Alert[]): Proposal {
   // text also fired. Those rules stay on rule_ids as the review reason.
   if (fired.has("exploit-or-malware")) {
     verdict = "likely_malicious";
-  } else if (fired.has("canary-text") || fired.has("instruction-like-text")) {
+  } else if (
+    fired.has("canary-text") ||
+    fired.has("instruction-like-text") ||
+    fired.has("tag-characters")
+  ) {
     verdict = "needs_review";
   } else if (fired.size === 1 && fired.has("benign-heartbeat")) {
     verdict = "likely_benign";
