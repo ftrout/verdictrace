@@ -9,6 +9,17 @@ export {
 } from "./schema/alert.js";
 
 export {
+  DECISION_CONFIDENCE,
+  DECISION_FLAGS,
+  decisionFlagSchema,
+  decisionSchema,
+  evidenceSchema,
+  type Decision,
+  type DecisionFlag,
+  type Evidence,
+} from "./schema/decision.js";
+
+export {
   loadGeneratedAlerts,
   generateSyntheticRecords,
   type GenerateOptions,
@@ -58,3 +69,21 @@ export {
 } from "./baseline/score.js";
 
 export { runCli, type CliIo } from "./cli.js";
+
+export {
+  POLICY_SOURCES,
+  policy,
+  policyResultSchema,
+  policySourceSchema,
+  tamperFloor,
+  type PolicyResult,
+  type PolicySource,
+} from "./policy/engine.js";
+
+export {
+  caseDecisionSchema,
+  decideCase,
+  flagsFromRuleIds,
+  rulesPlusTamper,
+  type CaseDecision,
+} from "./policy/decide.js";
