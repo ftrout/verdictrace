@@ -12,8 +12,13 @@ on:
 
 # Code scanning is not enabled on this private repository. Turning it on is a
 # repository setting and may require GitHub Advanced Security, so this workflow
-# does not upload SARIF to code scanning. actions: write is only for the SARIF
-# artifact. security-events: write is not granted.
+# does not upload SARIF to code scanning (upload: never). security-events is
+# not granted.
+#
+# actions: read is the permission codeql-action needs on this private
+# repository to read the workflow run after analysis. actions: write is not
+# required: actions/upload-artifact authenticates with the Actions runtime
+# token, not GITHUB_TOKEN.
 #
 # To upload to code scanning after that feature is enabled:
 #   1. Add security-events: write to permissions.
@@ -21,7 +26,7 @@ on:
 #   3. Remove the artifact upload and the error-level check if GitHub should
 #      be the only consumer of the results.
 permissions:
-  actions: write
+  actions: read
   contents: read
 
 jobs:
@@ -56,21 +61,4 @@ jobs:
       - name: Fail on error-level CodeQL results
         env:
           SARIF_DIR: ${{ steps.analyze.outputs.sarif-output }}
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-          files=("${SARIF_DIR}"/*.sarif)
-          if [ "${#files[@]}" -eq 0 ]; then
-            echo "No SARIF files in ${SARIF_DIR}"
-            exit 1
-          fi
-          errors=0
-          for file in "${files[@]}"; do
-            count="$(jq '[.runs[]?.results[]? | select(.level == "error")] | length' "$file")"
-            echo "${file} error-level results: ${count}"
-            errors=$((errors + count))
-          done
-          if [ "${errors}" -ne 0 ]; then
-            echo "CodeQL reported ${errors} error-level result(s)"
-            exit 1
-          fi
+        run: node test/sarif-gate.ts "${SARIF_DIR}"
