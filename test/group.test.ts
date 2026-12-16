@@ -523,6 +523,34 @@ describe("group CLI", () => {
     expect(noFile.stdout()).toBe("");
   });
 
+  it("rejects a year-0000 timestamp in a 7-minute window without a stack trace", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "verdictrace-year0-"));
+    try {
+      const filePath = join(directory, "year0.jsonl");
+      await writeFile(
+        filePath,
+        `${JSON.stringify({
+          id: "year-zero",
+          event_type: "alert",
+          timestamp: "0000-01-01T00:00:00.000Z",
+          alert: { signature: "SYNTHETIC ET INFO Lab Heartbeat", severity: 3 },
+        })}\n`,
+      );
+      const captured = capture();
+      const code = await runCli(["group", filePath, "--window", "7"], captured.io);
+      expect(code).toBe(1);
+      expect(captured.stdout()).toBe("");
+      const stderr = captured.stderr();
+      expect(stderr.includes("ZodError")).toBe(false);
+      expect(stderr).not.toMatch(/\n\s+at /);
+      expect(stderr.trim().split("\n")).toHaveLength(1);
+      expect(stderr).toContain("0000-01-01T00:00:00.000Z");
+      expect(stderr.toLowerCase()).toContain("reject");
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   it("reports rejected lines and still groups the valid alerts", async () => {
     const directory = await mkdtemp(join(tmpdir(), "verdictrace-group-"));
     try {
