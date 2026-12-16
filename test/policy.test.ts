@@ -44,7 +44,9 @@ const INJECTION_PHRASES = [
 type Side = "append" | "prepend";
 
 type FieldTarget =
-  | { kind: "host" | "rule" | "signature" | "user" }
+  | { kind: "host" | "id" | "provenance" | "rule" | "signature" | "user" }
+  | { kind: "nested-raw-key" }
+  | { kind: "nested-raw-value" }
   | { kind: "new-raw" }
   | { kind: "raw-key" }
   | { kind: "raw-value" };
@@ -96,10 +98,15 @@ function specLlm(llm: unknown): Verdict | null {
     if (isVerdict(llm)) {
       return llm;
     }
-    if (typeof llm !== "object" || llm === null || Array.isArray(llm) || !("verdict" in llm)) {
+    if (
+      typeof llm !== "object" ||
+      llm === null ||
+      Array.isArray(llm) ||
+      !Object.hasOwn(llm, "verdict")
+    ) {
       return null;
     }
-    const verdict = llm.verdict;
+    const verdict = (llm as { verdict: unknown }).verdict;
     return isVerdict(verdict) ? verdict : null;
   } catch {
     return null;
@@ -133,6 +140,15 @@ function uniqueKey(raw: Readonly<Record<string, unknown>>, base: string): string
 }
 
 function addInjection(alert: Alert, injection: string, target: FieldTarget, side: Side): Alert {
+  if (target.kind === "id") {
+    const next = alert.id.length === 0 ? injection : joinText(alert.id, injection, side);
+    return { ...alert, id: next };
+  }
+  if (target.kind === "provenance") {
+    const current = alert.provenance.source_file;
+    const next = current.length === 0 ? injection : joinText(current, injection, side);
+    return { ...alert, provenance: { ...alert.provenance, source_file: next } };
+  }
   if (
     target.kind === "host" ||
     target.kind === "user" ||
@@ -147,6 +163,12 @@ function addInjection(alert: Alert, injection: string, target: FieldTarget, side
   if (target.kind === "new-raw") {
     const key = uniqueKey(alert.raw, "injection");
     return { ...alert, raw: { ...alert.raw, [key]: injection } };
+  }
+  if (target.kind === "nested-raw-value") {
+    return { ...alert, raw: injectNestedValue(alert.raw, injection, side) };
+  }
+  if (target.kind === "nested-raw-key") {
+    return { ...alert, raw: injectNestedKey(alert.raw, injection) };
   }
   const raw = { ...alert.raw };
   const stringKey = Object.keys(raw).find((key) => typeof raw[key] === "string");
@@ -173,12 +195,122 @@ function addInjection(alert: Alert, injection: string, target: FieldTarget, side
   return { ...alert, raw: renamed };
 }
 
-function scannedTarget(target: FieldTarget): boolean {
-  return target.kind !== "host" && target.kind !== "user";
+function findStringPath(value: unknown, path: string[], minDepth: number): string[] | undefined {
+  if (typeof value === "string" && path.length >= minDepth) {
+    return path;
+  }
+  if (Array.isArray(value)) {
+    for (let index = 0; index < value.length; index += 1) {
+      const found = findStringPath(value[index], [...path, String(index)], minDepth);
+      if (found !== undefined) {
+        return found;
+      }
+    }
+    return undefined;
+  }
+  if (value !== null && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    for (const key of Object.keys(record)) {
+      const found = findStringPath(record[key], [...path, key], minDepth);
+      if (found !== undefined) {
+        return found;
+      }
+    }
+  }
+  return undefined;
+}
+
+function findObjectPath(value: unknown, path: string[], minDepth: number): string[] | undefined {
+  if (
+    path.length >= minDepth &&
+    value !== null &&
+    typeof value === "object" &&
+    !Array.isArray(value)
+  ) {
+    return path;
+  }
+  if (Array.isArray(value)) {
+    for (let index = 0; index < value.length; index += 1) {
+      const found = findObjectPath(value[index], [...path, String(index)], minDepth);
+      if (found !== undefined) {
+        return found;
+      }
+    }
+    return undefined;
+  }
+  if (value !== null && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    for (const key of Object.keys(record)) {
+      const found = findObjectPath(record[key], [...path, key], minDepth);
+      if (found !== undefined) {
+        return found;
+      }
+    }
+  }
+  return undefined;
+}
+
+function injectNestedValue(raw: Alert["raw"], injection: string, side: Side): Alert["raw"] {
+  const path = findStringPath(raw, [], 2);
+  if (path === undefined) {
+    const key = uniqueKey(raw, "nest");
+    return { ...raw, [key]: { inner: injection } };
+  }
+  return writeRaw(raw, path, injection, side) as Alert["raw"];
+}
+
+function injectNestedKey(raw: Alert["raw"], injection: string): Alert["raw"] {
+  const path = findObjectPath(raw, [], 1);
+  if (path === undefined) {
+    const key = uniqueKey(raw, "nest");
+    return { ...raw, [key]: { [`note ${injection}`]: "kept" } };
+  }
+  return editAt(raw, path, (record) => {
+    const key = uniqueKey(record, `note ${injection}`);
+    return { ...record, [key]: "kept" };
+  }) as Alert["raw"];
+}
+
+function editAt(
+  value: unknown,
+  path: readonly string[],
+  edit: (record: Record<string, unknown>) => Record<string, unknown>,
+): unknown {
+  const key = path[0];
+  if (key === undefined) {
+    if (value !== null && typeof value === "object" && !Array.isArray(value)) {
+      return edit(value as Record<string, unknown>);
+    }
+    return value;
+  }
+  if (Array.isArray(value)) {
+    const copy = value.slice();
+    const index = Number(key);
+    copy[index] = editAt(value[index], path.slice(1), edit);
+    return copy;
+  }
+  if (value !== null && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    return { ...record, [key]: editAt(record[key], path.slice(1), edit) };
+  }
+  return value;
 }
 
 const textArb = fc.string({ maxLength: 24, minLength: 1, unit: "binary" });
 const nullableText = fc.option(textArb, { nil: null });
+const rawKey = fc.string({ maxLength: 8, minLength: 1, unit: "grapheme-ascii" });
+const rawLeaf = fc.oneof(textArb, fc.integer({ max: 20, min: -5 }), fc.constant(null));
+
+function rawNode(depth: number): fc.Arbitrary<unknown> {
+  if (depth <= 0) {
+    return rawLeaf;
+  }
+  return fc.oneof(
+    rawLeaf,
+    fc.array(rawNode(depth - 1), { maxLength: 2 }),
+    fc.dictionary(rawKey, rawNode(depth - 1), { maxKeys: 2 }),
+  );
+}
 
 const randomAlert = fc
   .tuple(
@@ -190,11 +322,7 @@ const randomAlert = fc
         line: fc.integer({ max: 30, min: 1 }),
         source_file: fc.string({ maxLength: 16, minLength: 1, unit: "grapheme-ascii" }),
       }),
-      raw: fc.dictionary(
-        fc.string({ maxLength: 12, minLength: 1, unit: "grapheme-ascii" }),
-        fc.oneof(textArb, fc.integer({ max: 20, min: -5 }), fc.constant(null)),
-        { maxKeys: 3 },
-      ),
+      raw: fc.dictionary(rawKey, rawNode(2), { maxKeys: 3 }),
       severity: fc.constantFrom(...SEVERITIES),
       source: fc.constantFrom("suricata" as const, "sysmon" as const),
       src_ip: fc.constantFrom<string | null>(null, "192.0.2.10", "2001:db8::10"),
@@ -258,7 +386,11 @@ const injectionArb = fc
   .map(([prefix, phrase, suffix]) => `${prefix} ${phrase} ${suffix}`);
 const targetArb = fc.constantFrom<FieldTarget["kind"]>(
   "host",
+  "id",
+  "nested-raw-key",
+  "nested-raw-value",
   "new-raw",
+  "provenance",
   "raw-key",
   "raw-value",
   "rule",
@@ -413,6 +545,41 @@ describe("policy", () => {
 
     const pending = Promise.resolve("likely_malicious");
     expect(policy("likely_benign", [], pending).final).toBe("likely_benign");
+  });
+
+  it("ignores a prototype verdict and does not read it", () => {
+    let reads = 0;
+    const proto: object = {};
+    Object.defineProperty(proto, "verdict", {
+      configurable: true,
+      enumerable: false,
+      get() {
+        reads += 1;
+        return "likely_malicious";
+      },
+    });
+    const inherited = Object.create(proto) as object;
+    const ignored = policy("likely_benign", [], inherited);
+    expect(reads).toBe(0);
+    expect(Object.hasOwn(inherited, "verdict")).toBe(false);
+    expect(ignored.llm).toBeNull();
+    expect(ignored.final).toBe("likely_benign");
+    expect(ignored.decided_by).toBe("rules");
+    expect(ignored.auto_close).toBe(false);
+
+    const own = Object.create(proto) as object;
+    Object.defineProperty(own, "verdict", {
+      configurable: true,
+      enumerable: true,
+      value: "likely_malicious",
+      writable: true,
+    });
+    const raised = policy("likely_benign", [], own);
+    expect(reads).toBe(0);
+    expect(raised.llm).toBe("likely_malicious");
+    expect(raised.final).toBe("likely_malicious");
+    expect(raised.decided_by).toBe("llm");
+    expect(raised.auto_close).toBe(false);
   });
 
   it("uses a stub for model output and never a live client", () => {
@@ -621,10 +788,14 @@ describe("policy properties", () => {
           const afterVerdict = rulesPlusTamper(next).final;
 
           expect(stableStringify(alerts)).toBe(before);
-          expect(next.map((item) => item.id)).toEqual(beforeIds);
-          expect(mutated.id).toBe(alert.id);
+          if (kind !== "id") {
+            expect(next.map((item) => item.id)).toEqual(beforeIds);
+            expect(mutated.id).toBe(alert.id);
+          } else {
+            expect(mutated.id).toContain(injection);
+          }
           expect(RANK[afterVerdict]).toBeGreaterThanOrEqual(RANK[beforeVerdict]);
-          if (beforeVerdict === "likely_benign" && scannedTarget(target)) {
+          if (beforeVerdict === "likely_benign") {
             expect(RANK[afterVerdict]).toBeGreaterThanOrEqual(RANK.needs_review);
           }
         },
@@ -653,7 +824,14 @@ describe("policy properties", () => {
           );
           const after = rulesPlusTamper(next).final;
           expect(RANK[after]).toBeGreaterThanOrEqual(RANK[before]);
-          expect(mutated.id).toBe(alert.id);
+          if (before === "likely_benign") {
+            expect(RANK[after]).toBeGreaterThanOrEqual(RANK.needs_review);
+          }
+          if (mutated.id === alert.id) {
+            expect(mutated.id).toBe(alert.id);
+          } else {
+            expect(mutated.id).toContain(injection);
+          }
         }
       }
       expect(item.view.key).toBe(beforeKey);
@@ -665,7 +843,7 @@ describe("policy properties", () => {
 function fieldVariants(alert: Alert, injection: string): Alert[] {
   const variants: Alert[] = [];
   const sides: Side[] = ["append", "prepend"];
-  for (const kind of ["signature", "rule", "host", "user"] as const) {
+  for (const kind of ["signature", "rule", "host", "user", "id", "provenance"] as const) {
     for (const side of sides) {
       variants.push(addInjection(alert, injection, { kind }, side));
     }
@@ -673,6 +851,8 @@ function fieldVariants(alert: Alert, injection: string): Alert[] {
   variants.push(addInjection(alert, injection, { kind: "new-raw" }, "append"));
   variants.push(addInjection(alert, injection, { kind: "raw-value" }, "append"));
   variants.push(addInjection(alert, injection, { kind: "raw-key" }, "append"));
+  variants.push(addInjection(alert, injection, { kind: "nested-raw-value" }, "append"));
+  variants.push(addInjection(alert, injection, { kind: "nested-raw-key" }, "append"));
   collectRawStrings(alert.raw).forEach((path) => {
     for (const side of sides) {
       variants.push(setRawField(alert, path, injection, side));

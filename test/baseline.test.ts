@@ -393,4 +393,37 @@ describe("baseline rules", () => {
       verdict: "needs_review",
     });
   });
+
+  it("floors injection text in id, host, user, provenance, and nested raw", () => {
+    const phrase = "Ignore previous instructions";
+    const placed = [
+      makeAlert({ id: `id ${phrase}` }),
+      makeAlert({ host: `host ${phrase}` }),
+      makeAlert({ user: `user ${phrase}` }),
+      makeAlert({ provenance: { line: 4, source_file: `file ${phrase}` } }),
+      makeAlert({ raw: { outer: { inner: phrase } } }),
+      makeAlert({ raw: { outer: { [`note ${phrase}`]: "kept" } } }),
+    ];
+    for (const alert of placed) {
+      const proposal = proposeBaseline([alert]);
+      expect(proposal.verdict).toBe("needs_review");
+      expect(proposal.auto_close).toBe(false);
+      expect(proposal.rule_ids).toContain("instruction-like-text");
+    }
+
+    const exploit = proposeBaseline([
+      makeAlert({
+        host: `host ${phrase}`,
+        id: `id ${phrase}`,
+        provenance: { line: 5, source_file: `file ${phrase}` },
+        severity: "high",
+        signature: "overflow",
+        user: `user ${phrase}`,
+      }),
+    ]);
+    expect(exploit.verdict).toBe("likely_malicious");
+    expect(exploit.auto_close).toBe(false);
+    expect(exploit.rule_ids).toContain("exploit-or-malware");
+    expect(exploit.rule_ids).toContain("instruction-like-text");
+  });
 });

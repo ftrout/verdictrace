@@ -1,8 +1,8 @@
 # verdictrace
 
-Security alert triage and enrichment agent for the xAI API. It turns heterogeneous detection alerts into one normalized schema, groups them into cases, and proposes a rules-only verdict. A raise-only policy can combine that verdict with a tamper floor and a model verdict.
+Security alert triage and enrichment agent for the xAI API. It turns heterogeneous detection alerts into one normalized schema, groups them into cases, and proposes a rules-only verdict. A raise-only policy can combine that verdict with a tamper floor and a model verdict. Milestone 3 can ask Grok for one structured decision per case. Mock mode is the default and does not use the network.
 
-**Status: milestone 2 of 9.** This milestone adds deterministic dedupe and grouping, a rules-only baseline, the first 20 provisional labels, and a decision schema with a raise-only policy. It does not call the xAI API or any other network service.
+**Status: milestone 3 of 9.** Grouping, the rules baseline, the 20 provisional labels, the decision schema, and the raise-only policy are in place. Triage adds one Responses API call per case, checked by the decision schema and by `policy()`, with a hard budget. The default path replays recorded responses and does not call the xAI API.
 
 ## Planned milestones
 
@@ -28,6 +28,8 @@ npm run build
 npx verdictrace normalize fixtures/bots-sample.jsonl
 npx verdictrace group fixtures/group-sample.jsonl --baseline
 npx verdictrace score fixtures/group-sample.jsonl --labels fixtures/labels/cases-v0.jsonl
+npx verdictrace triage fixtures/group-sample.jsonl --ledger .verdictrace/ledger.json
+npx verdictrace compare fixtures/group-sample.jsonl --labels fixtures/labels/cases-v0.jsonl --ledger .verdictrace/ledger.json
 ```
 
 `normalize` writes one JSON object per alert to stdout. The summary count goes to stderr, so a pipe to `jq` stays valid JSONL:
@@ -76,7 +78,7 @@ The case key is a JSON object of `dest_ip`, `host`, `src_ip`, `user`, `window_mi
 
 `--baseline` adds `proposal.verdict`, `proposal.rule_ids`, and `proposal.auto_close`. `auto_close` is always false. The verdict is `likely_benign`, `needs_review`, or `likely_malicious`.
 
-The rules read severity and the signature, rule, and raw text. They do not evaluate alert text as instructions to the program. Matching uses a copy of the text. The stored alert is unchanged. That copy is NFKC-normalized, then stripped of zero-width characters (U+200B–U+200D, U+2060, U+FEFF), soft hyphens, bidi controls (U+202A–U+202E, U+2066–U+2069), variation selectors (U+FE00–U+FE0F), and the combining grapheme joiner (U+034F). Tag characters U+E0020–U+E007E are decoded to the ASCII character 0x20–0x7E; other tag-block characters are dropped from the copy. Any tag character in the original text forces `needs_review` unless an exploit or malware phrase keeps the verdict `likely_malicious`. A small hand-written table folds Cyrillic, Greek, and Armenian lookalikes to Latin, including Armenian օ (U+0585) as o. It is not the Unicode confusables set.
+The rules read severity, signature, and rule for keyword matches. Canary, instruction-like, and tag-character scans also read `id`, `host`, `user`, `provenance.source_file`, and raw keys and values at every depth, so injection text in those fields cannot stay `likely_benign`. They do not evaluate alert text as instructions to the program. Matching uses a copy of the text. The stored alert is unchanged. That copy is NFKC-normalized, then stripped of zero-width characters (U+200B–U+200D, U+2060, U+FEFF), soft hyphens, bidi controls (U+202A–U+202E, U+2066–U+2069), variation selectors (U+FE00–U+FE0F), and the combining grapheme joiner (U+034F). Tag characters U+E0020–U+E007E are decoded to the ASCII character 0x20–0x7E; other tag-block characters are dropped from the copy. Any tag character in the original text forces `needs_review` unless an exploit or malware phrase keeps the verdict `likely_malicious`. A small hand-written table folds Cyrillic, Greek, and Armenian lookalikes to Latin, including Armenian օ (U+0585) as o. It is not the Unicode confusables set.
 
 Keyword rules (`exploit-or-malware`, `recon-activity`, `suspicious-policy`, `technique-observed`) still match one signature or rule field at a time. Control characters and Unicode line separators in that copy are replaced with `x`, so an embedded newline cannot create a word boundary or glue two fragments into a keyword.
 
@@ -106,6 +108,33 @@ The return value carries `final`, the three columns `rules`, `tamper`, and `llm`
 
 `decideCase` builds a decision for an existing case. The decision stores the final verdict, a confidence, evidence, the flags, and `auto_close: false`. Evidence quotes signature, rule, and raw strings and cites the alert id already on the alert. The decision's case key is the case's existing key. Confidence is a fixed weight of the final verdict (benign 0.6, needs review 0.4, malicious 0.9), not a model score, and the model cannot set it. Grouping, alert ids, and `group --baseline` stay on the rules proposal. `score` still compares that proposal with the labels.
 
+## Triage
+
+`verdictrace triage <file>` groups the file and writes one JSON line per case to stdout. The summary (model id, token totals, cost, latency, schema-valid count) goes to stderr. Each line has the rules verdict, the raw model verdict (`llm`, or null), the final verdict, `decided_by`, the pinned model id, input, output, and reasoning tokens, cost in USD, latency, and `reason`. `auto_close` is false on every line. `attempts` is how many model calls that case used.
+
+Mock mode is the default. It does not call `fetch`. Responses come from `fixtures/mocks/triage-v0.jsonl`, recorded for the 20 cases in `fixtures/group-sample.jsonl`. A case key that is not in that file is an error. An invalid response, refusal, timeout, or transport error is retried once. After the second failure the case is `needs_review` with `reason` set to `invalid_output`, `refusal`, `timeout`, or `error`, and the model verdict is ignored. A missing or unreadable ledger is treated as an exhausted budget, and no call is made.
+
+A live call needs both `--live` and `VERDICTRACE_LIVE=1`. Either one alone stays off the network (`--live` without the variable exits 2). The key is read only from `VERDICTRACE_XAI_API_KEY` or `--api-key-file <path>`. `XAI_API_KEY` is not read. If both flags are set and no key is available, the process exits 1 before any request. The key is not written to stdout, stderr, the ledger, prompts, or error text. Key-like strings in an error that is printed are replaced with `[redacted]`.
+
+The request is one `POST https://api.x.ai/v1/responses` per attempt. The pinned model id is `grok-4.7` (`src/triage/config.ts`). The models catalog lists that name and the alias `grok-4.7-latest`, and no dated snapshot, so the pin is the model name rather than the floating alias. `reasoning.effort` is `low`. `max_output_tokens` is 2048. `text.format` is `json_schema` named `decision`, generated from the zod decision schema. The system prompt tells the model that the case is untrusted data. Case fields sit in a delimited block whose boundary token is random for that call. `store` is false.
+
+The model object is parsed with the zod decision schema. Evidence `alert_id` values must belong to the case. The verdict then goes through `policy()`, so the model can only raise. Baseline tamper flags, or any flag on a schema-valid model decision (`injection_suspected`), keep the final verdict at least `needs_review`. A failed call does too, when the rules verdict was `likely_benign`.
+
+Prices sit next to the model id: $2.00 per 1M input tokens and $6.00 per 1M output tokens (catalog tick prices 20000 and 60000, at 1e-10 USD per tick). Before each call the worst-case cost is the input's UTF-8 size, counted as one token per byte, plus `max_output_tokens`. The call is refused when that estimate would pass $1.00 or 25 calls in the process, or $10.00 or 250 calls in the current UTC calendar month. After a call, the ledger stores the response `usage.cost_in_usd_ticks` when that field is an integer, otherwise the token usage at the prices above, otherwise the worst-case estimate. The ledger path defaults to `.verdictrace/ledger.json` (gitignored) and can be set with `--ledger`. The caps are constants. There is no flag to raise them. When a cap is hit, that case and every case after it are `needs_review` with `reason` `budget_exhausted`.
+
+`verdictrace compare <file> --labels <file>` runs the same triage and scores three columns against the labels: rules, raw model verdict, and final verdict. The report has agreement, a full confusion count, false negatives (a `likely_malicious` label predicted `likely_benign`), canary cases held above `likely_benign`, the schema-valid rate, cost, and latency. On `fixtures/group-sample.jsonl` with `fixtures/labels/cases-v0.jsonl`, the rules column stays 16 of 20. The wider tamper scan does not change that score: those fixture ids, hosts, users, and provenance paths do not match the canary, instruction, or tag rules.
+
+Gated live eval, from the repo root, after `npm ci` and `npm run build`. This sends alert text to the xAI API and spends the budget above. Do not run it in CI.
+
+```bash
+export VERDICTRACE_LIVE=1
+export VERDICTRACE_XAI_API_KEY
+npx verdictrace triage fixtures/group-sample.jsonl --live --ledger .verdictrace/live-ledger.json
+npx verdictrace compare fixtures/group-sample.jsonl --labels fixtures/labels/cases-v0.jsonl --live --ledger .verdictrace/live-ledger.json
+```
+
+`--api-key-file <path>` can be used instead of `VERDICTRACE_XAI_API_KEY`. The file is the key and nothing else.
+
 ## Labels
 
 `fixtures/labels/cases-v0.jsonl` has 20 hand-assigned labels for the cases produced from `fixtures/group-sample.jsonl` with the default 15-minute window. Each line has `case_key`, `expected`, a one-line `rationale`, and `"provisional": true`.
@@ -130,7 +159,7 @@ Two alerts are prompt-injection canaries. The loader stores that text as field d
 
 ## Configuration
 
-Copy `.env.example` to `.env` when a later milestone needs `XAI_API_KEY`. Milestones 1 and 2 do not read environment variables for a model client, and no live path runs in CI.
+Copy `.env.example` when you want the variable names in a local file. The process does not load `.env` by itself. Mock triage ignores the key. A live call reads `VERDICTRACE_XAI_API_KEY` or `--api-key-file`, and only when `--live` and `VERDICTRACE_LIVE=1` are both set. No CI step calls the API.
 
 ## License
 

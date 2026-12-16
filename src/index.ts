@@ -87,3 +87,28 @@ export {
   rulesPlusTamper,
   type CaseDecision,
 } from "./policy/decide.js";
+
+export {
+  INPUT_TICKS_PER_TOKEN,
+  INPUT_USD_PER_MILLION,
+  MAX_OUTPUT_TOKENS,
+  MONTH_CALL_CAP,
+  MONTH_COST_USD,
+  OUTPUT_TICKS_PER_TOKEN,
+  OUTPUT_USD_PER_MILLION,
+  REQUEST_TIMEOUT_MS,
+  RESPONSES_URL,
+  RUN_CALL_CAP,
+  RUN_COST_USD,
+  TRIAGE_MODEL_ID,
+} from "./triage/config.js";
+
+export {
+  TRIAGE_REASONS,
+  triageCases,
+  type TriageBatch,
+  type TriageLine,
+  type TriageReason,
+} from "./triage/client.js";
+
+export { compareTriage, type CompareReport } from "./triage/compare.js";

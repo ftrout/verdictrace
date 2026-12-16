@@ -1,5 +1,6 @@
 import { proposeBaseline } from "./baseline/rules.js";
 import { formatScoreReport, loadLabels, scoreProposals } from "./baseline/score.js";
+import { executeCompare, executeTriage, type TriageCommand } from "./triage/command.js";
 import {
   DEFAULT_WINDOW_MINUTES,
   formatGroupSummary,
@@ -23,15 +24,21 @@ const USAGE = [
   "  normalize <file>",
   "  group <file> [--window <minutes>] [--baseline]",
   "  score <file> --labels <file> [--window <minutes>]",
+  "  triage <file> [--window <minutes>] [--live] [--api-key-file <path>] [--ledger <path>]",
+  "  compare <file> --labels <file> [--window <minutes>] [--live] [--api-key-file <path>] [--ledger <path>]",
   "",
   "normalize writes one JSON alert per line to stdout, then a summary count on stderr.",
   "group writes one JSON case per line to stdout. The summary (alerts in, cases out, and the reduction) goes to stderr.",
   "score compares baseline verdicts with a labels file and prints a confusion count.",
-  "Rejected alert records are written to stderr and do not stop normalize or group.",
+  "triage writes one JSON line per case to stdout. The summary (tokens, cost, latency) goes to stderr.",
+  "Mock mode is the default and does not contact the network. It replays fixtures/mocks/triage-v0.jsonl.",
+  "A live call needs both --live and VERDICTRACE_LIVE=1, and a key in VERDICTRACE_XAI_API_KEY or --api-key-file.",
+  "compare scores the rules verdict, the raw model verdict, and the final verdict against a labels file.",
+  "Rejected alert records are written to stderr and do not stop normalize, group, triage, or compare.",
   "A labels file that cannot be parsed exits 1 without a score.",
-  "Exit code 0 means the input files were read. Exit code 1 means a file could not be read, or a timestamp's time bucket falls outside ISO-8601 years 0000-9999.",
+  "Exit code 0 means the input files were read. Exit code 1 means a file could not be read, a live key was missing, or a timestamp's time bucket falls outside ISO-8601 years 0000-9999.",
   "That timestamp is rejected and not clamped, because clamping would put the alert in a different window.",
-  "Exit code 2 means the command line was not understood.",
+  "Exit code 2 means the command line was not understood, or --live was set without VERDICTRACE_LIVE=1.",
   "",
 ].join("\n");
 
@@ -40,7 +47,9 @@ type ParsedArgs =
   | { kind: "usage" }
   | { kind: "normalize"; filePath: string }
   | { kind: "group"; baseline: boolean; filePath: string; windowMinutes: number }
-  | { kind: "score"; filePath: string; labelsPath: string; windowMinutes: number };
+  | { kind: "score"; filePath: string; labelsPath: string; windowMinutes: number }
+  | (TriageCommand & { kind: "compare" })
+  | (TriageCommand & { kind: "triage" });
 
 function parseWindowMinutes(text: string): number | null {
   if (!/^[1-9][0-9]{0,8}$/.test(text)) {
@@ -174,6 +183,141 @@ function parseScore(args: readonly string[]): ParsedArgs {
   return { kind: "score", filePath, labelsPath, windowMinutes };
 }
 
+function takeValue(
+  arg: string,
+  name: string,
+  args: readonly string[],
+  index: number,
+): { next: number; value: string } | undefined {
+  const prefix = `${name}=`;
+  if (arg === name) {
+    const value = args[index + 1];
+    if (value === undefined || value.length === 0 || value.startsWith("-")) {
+      return undefined;
+    }
+    return { next: index + 1, value };
+  }
+  if (arg.startsWith(prefix)) {
+    const value = arg.slice(prefix.length);
+    if (value.length === 0) {
+      return undefined;
+    }
+    return { next: index, value };
+  }
+  return undefined;
+}
+
+function parseTriageCommand(args: readonly string[], kind: "compare" | "triage"): ParsedArgs {
+  let filePath: string | undefined;
+  let labelsPath: string | undefined;
+  let ledgerPath: string | undefined;
+  let apiKeyFile: string | undefined;
+  let windowMinutes = DEFAULT_WINDOW_MINUTES;
+  let live = false;
+  let sawWindow = false;
+  let sawLive = false;
+  let sawLedger = false;
+  let sawKey = false;
+  let sawLabels = false;
+
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index];
+    if (arg === undefined || arg.length === 0) {
+      return { kind: "usage" };
+    }
+    if (arg === "--live") {
+      if (sawLive) {
+        return { kind: "usage" };
+      }
+      sawLive = true;
+      live = true;
+      continue;
+    }
+    if (arg.startsWith("--live=")) {
+      return { kind: "usage" };
+    }
+    if (arg === "--window" || arg.startsWith("--window=")) {
+      if (sawWindow) {
+        return { kind: "usage" };
+      }
+      sawWindow = true;
+      const taken = takeValue(arg, "--window", args, index);
+      if (taken === undefined) {
+        return { kind: "usage" };
+      }
+      const parsed = parseWindowMinutes(taken.value);
+      if (parsed === null) {
+        return { kind: "usage" };
+      }
+      windowMinutes = parsed;
+      index = taken.next;
+      continue;
+    }
+    if (arg === "--labels" || arg.startsWith("--labels=")) {
+      if (kind === "triage" || sawLabels) {
+        return { kind: "usage" };
+      }
+      sawLabels = true;
+      const taken = takeValue(arg, "--labels", args, index);
+      if (taken === undefined) {
+        return { kind: "usage" };
+      }
+      labelsPath = taken.value;
+      index = taken.next;
+      continue;
+    }
+    if (arg === "--ledger" || arg.startsWith("--ledger=")) {
+      if (sawLedger) {
+        return { kind: "usage" };
+      }
+      sawLedger = true;
+      const taken = takeValue(arg, "--ledger", args, index);
+      if (taken === undefined) {
+        return { kind: "usage" };
+      }
+      ledgerPath = taken.value;
+      index = taken.next;
+      continue;
+    }
+    if (arg === "--api-key-file" || arg.startsWith("--api-key-file=")) {
+      if (sawKey) {
+        return { kind: "usage" };
+      }
+      sawKey = true;
+      const taken = takeValue(arg, "--api-key-file", args, index);
+      if (taken === undefined) {
+        return { kind: "usage" };
+      }
+      apiKeyFile = taken.value;
+      index = taken.next;
+      continue;
+    }
+    if (arg.startsWith("-")) {
+      return { kind: "usage" };
+    }
+    if (filePath !== undefined) {
+      return { kind: "usage" };
+    }
+    filePath = arg;
+  }
+
+  if (filePath === undefined) {
+    return { kind: "usage" };
+  }
+  if (kind === "compare" && labelsPath === undefined) {
+    return { kind: "usage" };
+  }
+  return {
+    apiKeyFile,
+    filePath,
+    kind,
+    labelsPath,
+    ledgerPath,
+    live,
+    windowMinutes,
+  };
+}
+
 function parseArgs(argv: readonly string[]): ParsedArgs {
   if (argv.length === 1 && (argv[0] === "-h" || argv[0] === "--help")) {
     return { kind: "help" };
@@ -194,6 +338,12 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
   }
   if (command === "score") {
     return parseScore(argv.slice(1));
+  }
+  if (command === "triage") {
+    return parseTriageCommand(argv.slice(1), "triage");
+  }
+  if (command === "compare") {
+    return parseTriageCommand(argv.slice(1), "compare");
   }
   return { kind: "usage" };
 }
@@ -333,7 +483,11 @@ async function runScore(
   return 0;
 }
 
-export async function runCli(argv: readonly string[], io: CliIo): Promise<number> {
+export async function runCli(
+  argv: readonly string[],
+  io: CliIo,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<number> {
   const parsed = parseArgs(argv);
   if (parsed.kind === "help") {
     io.stdout(USAGE);
@@ -348,6 +502,12 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
   }
   if (parsed.kind === "group") {
     return runGroup(parsed.filePath, parsed.windowMinutes, parsed.baseline, io);
+  }
+  if (parsed.kind === "triage") {
+    return executeTriage(parsed, io, env);
+  }
+  if (parsed.kind === "compare") {
+    return executeCompare(parsed, io, env);
   }
   return runScore(parsed.filePath, parsed.labelsPath, parsed.windowMinutes, io);
 }

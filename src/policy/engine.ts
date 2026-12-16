@@ -42,7 +42,8 @@ function readLlmVerdict(llm: unknown): Verdict | undefined {
       const parsed = verdictSchema.safeParse(llm);
       return parsed.success ? parsed.data : undefined;
     }
-    if (!isRecord(llm) || !("verdict" in llm)) {
+    // Own property only. A verdict inherited from the prototype is not model output.
+    if (!isRecord(llm) || !Object.hasOwn(llm, "verdict")) {
       return undefined;
     }
     const parsed = verdictSchema.safeParse(llm.verdict);

@@ -211,15 +211,26 @@ function signatureAndRuleFields(alerts: readonly Alert[]): string[] {
   return fields;
 }
 
+// Canary, instruction, and tag scans. Keyword rules do not use this list.
+// Host, user, id, and provenance are included so injection text there cannot
+// stay on the benign path. Raw keys and values are included at every depth.
 function observedFields(alerts: readonly Alert[]): string[] {
   const fields: string[] = [];
   for (const alert of alerts) {
+    fields.push(alert.id);
+    if (alert.host !== null) {
+      fields.push(alert.host);
+    }
+    if (alert.user !== null) {
+      fields.push(alert.user);
+    }
     if (alert.signature !== null) {
       fields.push(alert.signature);
     }
     if (alert.rule !== null) {
       fields.push(alert.rule);
     }
+    fields.push(alert.provenance.source_file);
     collectStrings(alert.raw, fields);
   }
   return fields;
