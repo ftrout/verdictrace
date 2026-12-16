@@ -58,7 +58,7 @@ Records that fail validation are written to stderr with a line number and are sk
 
 ## Normalized alert
 
-Each alert has `id`, `source` (`suricata` or `sysmon`), an ISO-8601 `timestamp`, `host`, `user`, `src_ip`, `dest_ip`, `signature`, `rule`, `severity`, a `raw` map of the original record, and `provenance` (`source_file` and 1-based `line`). Suricata rows fill `signature`. Sysmon rows fill `rule`. At least one of those two is required. Severity is `informational`, `low`, `medium`, `high`, or `critical`.
+Each alert has `id`, `source` (`suricata` or `sysmon`), an ISO-8601 `timestamp`, `host`, `user`, `src_ip`, `dest_ip`, `signature`, `rule`, `severity`, a `raw` map of the original record, and `provenance` (`source_file` and 1-based `line`). An explicit `id` is kept. A `flow_id`, or a Sysmon `EventRecordID` or `RecordNumber`, becomes `source:value` when that id appears once in the file. When it is missing, or when the same native id is shared by different alerts, the id is `source:sha256:` plus the first 32 hex characters of a SHA-256 of the canonical normalized alert. The hash excludes `id` and provenance, so inserting a blank line does not change it. Identical content can share the hash. Grouping does not use `id` to decide which alerts are duplicates. Suricata rows fill `signature`. Sysmon rows fill `rule`. At least one of those two is required. Severity is `informational`, `low`, `medium`, `high`, or `critical`.
 
 Suricata's numeric scale maps as 1 high, 2 medium, 3 low, 4 informational. Sysmon's Windows `Level` maps as 1 critical, 2 high, 3 medium, 4 and 5 informational. Named severities are kept. A Splunk blank sentinel (`-`) becomes a null host, user, or IP. The original record is kept on `raw`, including any text in its fields.
 

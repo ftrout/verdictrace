@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 import { z } from "zod";
 
 import {
@@ -7,6 +9,7 @@ import {
   type Provenance,
   type Severity,
 } from "../schema/alert.js";
+import { stableStringify } from "../stable-json.js";
 
 export type RejectedRecord = {
   line: number;
@@ -149,7 +152,7 @@ function readIp(
   return { ok: true, value: parsed.data };
 }
 
-function inferSource(record: Record<string, unknown>): string | null {
+function inferSource(record: Record<string, unknown>): "suricata" | "sysmon" | null {
   const sourcetype = readTrimmedText(record, ["sourcetype"], "sourcetype");
   if (sourcetype.ok && sourcetype.value !== null) {
     if (/suricata/i.test(sourcetype.value)) {
@@ -179,8 +182,11 @@ function inferSource(record: Record<string, unknown>): string | null {
   }
 
   const source = readTrimmedText(record, ["source"], "source");
-  if (source.ok && source.value !== null && /^(suricata|sysmon)$/i.test(source.value)) {
-    return source.value.toLowerCase();
+  if (source.ok && source.value !== null) {
+    const named = source.value.toLowerCase();
+    if (named === "suricata" || named === "sysmon") {
+      return named;
+    }
   }
 
   return null;
@@ -430,13 +436,7 @@ function idPart(value: unknown): string | undefined {
   return trimmed;
 }
 
-function buildId(
-  record: Record<string, unknown>,
-  source: string,
-  line: number,
-  signature: string | null,
-  rule: string | null,
-): string {
+function nativeId(record: Record<string, unknown>, source: string): string | undefined {
   const explicit = idPart(lookup(record, "id"));
   if (explicit !== undefined) {
     return explicit;
@@ -449,8 +449,59 @@ function buildId(
   if (eventRecordId !== undefined) {
     return `${source}:${eventRecordId}`;
   }
-  const label = signature ?? rule ?? "alert";
-  return `${source}:${line}:${label}`;
+  return undefined;
+}
+
+type IdContent = Pick<
+  Alert,
+  | "dest_ip"
+  | "host"
+  | "raw"
+  | "rule"
+  | "severity"
+  | "signature"
+  | "source"
+  | "src_ip"
+  | "timestamp"
+  | "user"
+>;
+
+// Provenance, including the line number, is not part of the hash.
+export function contentFallbackId(alert: IdContent): string {
+  const digest = createHash("sha256")
+    .update(
+      stableStringify({
+        dest_ip: alert.dest_ip,
+        host: alert.host,
+        raw: alert.raw,
+        rule: alert.rule,
+        severity: alert.severity,
+        signature: alert.signature,
+        source: alert.source,
+        src_ip: alert.src_ip,
+        timestamp: alert.timestamp,
+        user: alert.user,
+      }),
+    )
+    .digest("hex")
+    .slice(0, 32);
+  return `${alert.source}:sha256:${digest}`;
+}
+
+export function stabilizeAlertIds(alerts: readonly Alert[]): Alert[] {
+  const counts = new Map<string, number>();
+  for (const alert of alerts) {
+    counts.set(alert.id, (counts.get(alert.id) ?? 0) + 1);
+  }
+  return alerts.map((alert) => {
+    if ((counts.get(alert.id) ?? 0) < 2) {
+      return alert;
+    }
+    if (alert.id.startsWith(`${alert.source}:sha256:`)) {
+      return alert;
+    }
+    return { ...alert, id: contentFallbackId(alert) };
+  });
 }
 
 function zodMessage(error: z.ZodError): string {
@@ -517,18 +568,22 @@ export function normalizeRawRecord(value: unknown, provenance: Provenance): Norm
     return severity;
   }
 
-  const parsed = alertSchema.safeParse({
-    id: buildId(record, source, provenance.line, signature.value, rule.value),
-    source,
-    timestamp: timestamp.value,
-    host: host.value,
-    user: user.value,
-    src_ip: srcIp.value,
+  const raw = structuredClone(record);
+  const content = {
     dest_ip: destIp.value,
-    signature: signature.value,
+    host: host.value,
+    raw,
     rule: rule.value,
     severity: severity.value,
-    raw: structuredClone(record),
+    signature: signature.value,
+    source,
+    src_ip: srcIp.value,
+    timestamp: timestamp.value,
+    user: user.value,
+  };
+  const parsed = alertSchema.safeParse({
+    ...content,
+    id: nativeId(record, source) ?? contentFallbackId(content),
     provenance,
   });
 
