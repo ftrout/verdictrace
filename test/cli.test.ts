@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -215,6 +216,33 @@ describe("normalize CLI", () => {
       expect(stderr.includes(raw)).toBe(false);
     }
     expect(Buffer.from(stderr, "utf8").filter((byte) => byte === 0x0a)).toHaveLength(1);
+  });
+
+  it("prints JSONL on stdout so jq can read normalize and group", async () => {
+    const normalized = capture();
+    expect(await runCli(["normalize", fixturePath], normalized.io)).toBe(0);
+    expect(normalized.stdout().includes("summary ")).toBe(false);
+    expect(normalized.stderr()).toContain("summary normalized=20 rejected=0");
+    const normalizeJq = spawnSync("jq", ["-c", "."], {
+      input: normalized.stdout(),
+      encoding: "utf8",
+    });
+    expect(normalizeJq.status).toBe(0);
+
+    const grouped = capture();
+    expect(await runCli(["group", fixturePath], grouped.io)).toBe(0);
+    expect(grouped.stdout().includes("summary ")).toBe(false);
+    expect(grouped.stderr()).toContain("summary alerts_in=20 cases_out=20");
+    const lines = grouped
+      .stdout()
+      .split("\n")
+      .filter((line) => line.length > 0);
+    expect(lines.length).toBeGreaterThan(0);
+    for (const line of lines) {
+      JSON.parse(line);
+    }
+    const groupJq = spawnSync("jq", ["-c", "."], { input: grouped.stdout(), encoding: "utf8" });
+    expect(groupJq.status).toBe(0);
   });
 
   it("prints usage and returns 0 for help", async () => {
