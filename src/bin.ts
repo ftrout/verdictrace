@@ -11,6 +11,15 @@ process.stdout.on("error", (error: NodeJS.ErrnoException) => {
   throw error;
 });
 
+// A closed or full stderr must not turn a successful run into exit 1.
+// Stdout errors other than EPIPE still fail the process.
+process.stderr.on("error", (error: NodeJS.ErrnoException) => {
+  if (error.code === "EPIPE" || error.code === "ENOSPC") {
+    return;
+  }
+  throw error;
+});
+
 const code = await runCli(process.argv.slice(2), {
   stdout: (chunk: string) => {
     process.stdout.write(chunk);

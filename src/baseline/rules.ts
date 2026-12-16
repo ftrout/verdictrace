@@ -79,6 +79,7 @@ const LOOKALIKE_LATIN = new Map<number, string>([
   [0x0455, "s"],
   [0x0456, "i"],
   [0x0458, "j"],
+  [0x0585, "o"],
   [0x0391, "A"],
   [0x0392, "B"],
   [0x0395, "E"],
@@ -122,7 +123,10 @@ function mapControls(text: string, replacement: string): string {
 }
 
 function isMatchNoise(code: number): boolean {
-  if (code === 0x00ad || code === 0x2060 || code === 0xfeff) {
+  if (code === 0x00ad || code === 0x034f || code === 0x2060 || code === 0xfeff) {
+    return true;
+  }
+  if (code >= 0xfe00 && code <= 0xfe0f) {
     return true;
   }
   if (code >= 0x200b && code <= 0x200d) {
