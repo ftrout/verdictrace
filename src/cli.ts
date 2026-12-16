@@ -24,8 +24,8 @@ const USAGE = [
   "  group <file> [--window <minutes>] [--baseline]",
   "  score <file> --labels <file> [--window <minutes>]",
   "",
-  "normalize writes one JSON alert per line, then a summary count.",
-  "group writes one JSON case per line, then alerts in, cases out, and the reduction.",
+  "normalize writes one JSON alert per line to stdout, then a summary count on stderr.",
+  "group writes one JSON case per line to stdout. The summary (alerts in, cases out, and the reduction) goes to stderr.",
   "score compares baseline verdicts with a labels file and prints a confusion count.",
   "Rejected alert records are written to stderr and do not stop normalize or group.",
   "A labels file that cannot be parsed exits 1 without a score.",
@@ -241,7 +241,7 @@ async function runNormalize(filePath: string, io: CliIo): Promise<number> {
   for (const alert of batch.alerts) {
     io.stdout(`${JSON.stringify(alert)}\n`);
   }
-  io.stdout(`summary normalized=${batch.alerts.length} rejected=${batch.rejected.length}\n`);
+  io.stderr(`summary normalized=${batch.alerts.length} rejected=${batch.rejected.length}\n`);
   writeRejections(io, batch);
   return 0;
 }
@@ -276,7 +276,7 @@ async function runGroup(
   for (const item of cases) {
     io.stdout(`${serializeCase(item, baseline)}\n`);
   }
-  io.stdout(`${formatGroupSummary(batch.alerts.length, cases.length, batch.rejected.length)}\n`);
+  io.stderr(`${formatGroupSummary(batch.alerts.length, cases.length, batch.rejected.length)}\n`);
   writeRejections(io, batch);
   return 0;
 }

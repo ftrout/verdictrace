@@ -30,13 +30,13 @@ npx verdictrace group fixtures/group-sample.jsonl --baseline
 npx verdictrace score fixtures/group-sample.jsonl --labels fixtures/labels/cases-v0.jsonl
 ```
 
-`normalize` writes one JSON object per alert, then a summary line:
+`normalize` writes one JSON object per alert to stdout. The summary count goes to stderr, so a pipe to `jq` stays valid JSONL:
 
 ```text
 summary normalized=20 rejected=0
 ```
 
-`group` writes one JSON case per line, then:
+`group` writes one JSON case per line to stdout. Its summary goes to stderr:
 
 ```text
 summary alerts_in=25 cases_out=20 rejected=0 reduction=20.0%
