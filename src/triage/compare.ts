@@ -1,8 +1,11 @@
-import { VERDICTS, proposeBaseline, type Verdict } from "../baseline/rules.js";
+import { z } from "zod";
+
+import { VERDICTS, proposeBaseline, verdictSchema, type Verdict } from "../baseline/rules.js";
 import { formatPercent, type BuiltCase } from "../group/cases.js";
 import type { ConfusionCounts, Label } from "../baseline/score.js";
+import { policySourceSchema } from "../policy/engine.js";
+import { TRIAGE_REASONS, type TriageLine } from "./client.js";
 import { ticksFromUsd, formatUsdFromTicks } from "./config.js";
-import type { TriageLine } from "./client.js";
 
 export type ColumnName = "final" | "llm" | "rules";
 
@@ -127,6 +130,76 @@ export function compareTriage(
     schemaValid,
     schemaValidRate: formatPercent(schemaValid, lines.length),
   };
+}
+
+const safeCount = z
+  .number()
+  .int()
+  .nonnegative()
+  .refine((value) => Number.isSafeInteger(value), "out of range");
+
+const triageLineSchema = z.strictObject({
+  attempts: safeCount,
+  auto_close: z.literal(false),
+  case_key: z.string().min(1),
+  cost_usd: z.string().regex(/^\d+\.\d{10}$/),
+  decided_by: policySourceSchema,
+  final: verdictSchema,
+  injection_suspected: z.boolean(),
+  input_tokens: safeCount,
+  latency_ms: safeCount,
+  llm: verdictSchema.nullable(),
+  model: z.string().min(1).max(128),
+  output_tokens: safeCount,
+  reason: z.enum(TRIAGE_REASONS).nullable(),
+  reasoning_tokens: safeCount,
+  rules: verdictSchema,
+  schema_valid: z.boolean(),
+});
+
+export type LoadedTriageLines =
+  { lines: TriageLine[]; ok: true } | { messages: string[]; ok: false };
+
+export function loadTriageLines(text: string): LoadedTriageLines {
+  const body = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+  const rows = body.split(/\r?\n/);
+  const lines: TriageLine[] = [];
+  const messages: string[] = [];
+  for (let index = 0; index < rows.length; index += 1) {
+    const row = rows[index] ?? "";
+    if (row.trim().length === 0) {
+      continue;
+    }
+    const lineNumber = index + 1;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(row) as unknown;
+    } catch {
+      messages.push(`line ${lineNumber}: invalid JSON`);
+      continue;
+    }
+    const result = triageLineSchema.safeParse(parsed);
+    if (!result.success) {
+      messages.push(`line ${lineNumber}: invalid triage record`);
+      continue;
+    }
+    lines.push(result.data);
+  }
+  if (messages.length > 0) {
+    return { messages, ok: false };
+  }
+  return { lines, ok: true };
+}
+
+export function recordedCalls(lines: readonly TriageLine[]): number | undefined {
+  let total = 0;
+  for (const line of lines) {
+    total += line.attempts;
+    if (!Number.isSafeInteger(total)) {
+      return undefined;
+    }
+  }
+  return total;
 }
 
 export function formatCompareReport(report: CompareReport): string[] {

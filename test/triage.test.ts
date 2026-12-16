@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -17,6 +17,7 @@ import {
   MAX_OUTPUT_TOKENS,
   MONTH_CALL_CAP,
   MONTH_COST_TICKS,
+  MONTH_COST_USD,
   OUTPUT_TICKS_PER_TOKEN,
   OUTPUT_USD_PER_MILLION,
   REQUEST_TIMEOUT_MS,
@@ -33,7 +34,8 @@ import {
   type Transport,
   type TriageLine,
 } from "../src/triage/client.js";
-import { compareTriage } from "../src/triage/compare.js";
+import { LedgerLocked, acquireLedgerLock, ledgerLockPath } from "../src/triage/budget.js";
+import { compareTriage, formatCompareReport } from "../src/triage/compare.js";
 import { parseMockText } from "../src/triage/mock.js";
 import {
   SYSTEM_PROMPT,
@@ -156,6 +158,22 @@ async function tempLedger(): Promise<{ dir: string; path: string }> {
   return { dir, path: join(dir, "ledger.json") };
 }
 
+function expectMissing(path: string): Promise<void> {
+  return expect(access(path)).rejects.toMatchObject({ code: "ENOENT" });
+}
+
+const LIVE_ENV = { VERDICTRACE_LIVE: "1", VERDICTRACE_XAI_API_KEY: KEY };
+
+const ONE_ALERT =
+  '{"id":"good-1","sourcetype":"suricata","timestamp":"2024-06-01T00:00:00.000Z","alert":{"signature":"SYNTHETIC ET INFO Lab Heartbeat","severity":3}}\n';
+
+function ledgerDocument(at: string): string {
+  return `${JSON.stringify({
+    calls: [{ at, calls: 1, cost_ticks: 1, model: TRIAGE_MODEL_ID }],
+    version: 1,
+  })}\n`;
+}
+
 describe("triage request", () => {
   it("pins the documented model, prices, and response shape", () => {
     expect(TRIAGE_MODEL_ID).toBe("grok-4.7");
@@ -165,6 +183,7 @@ describe("triage request", () => {
     expect(OUTPUT_TICKS_PER_TOKEN * 1_000_000).toBe(Number(TICKS_PER_USD) * OUTPUT_USD_PER_MILLION);
     expect(RUN_COST_USD).toBe(1);
     expect(RUN_CALL_CAP).toBe(25);
+    expect(MONTH_COST_USD).toBe(10);
     expect(MONTH_CALL_CAP).toBe(250);
     expect(REQUEST_TIMEOUT_MS).toBe(30_000);
     expect(MAX_OUTPUT_TOKENS).toBe(2048);
@@ -523,9 +542,211 @@ describe("triage budget", () => {
       });
       expect(calls).toBe(0);
       expect(result.ledgerOk).toBe(false);
+      expect(result.ledgerError).toContain("corrupt");
       expect(result.lines[0]?.reason).toBe("budget_exhausted");
+      expect(await readFile(path, "utf8")).toBe("{");
     } finally {
       await rm(dir, { force: true, recursive: true });
+    }
+  });
+
+  it("does not treat an empty or whitespace ledger as a new month", async () => {
+    const { dir, path } = await tempLedger();
+    try {
+      for (const contents of ["", "\n", " \t\n"]) {
+        await writeFile(path, contents);
+        let calls = 0;
+        const result = await triageCases([onlyCase([makeAlert()])], {
+          ledgerPath: path,
+          transport: () => {
+            calls += 1;
+            return Promise.resolve(decisionBody("beat-1", "needs_review"));
+          },
+        });
+        expect(calls).toBe(0);
+        expect(result.ledgerOk).toBe(false);
+        expect(result.ledgerError).toContain("refusing to reset the monthly cap");
+        expect(await readFile(path, "utf8")).toBe(contents);
+        await expectMissing(ledgerLockPath(path));
+      }
+    } finally {
+      await rm(dir, { force: true, recursive: true });
+    }
+  });
+
+  it("blocks a second run while the ledger lock is held", async () => {
+    const { dir, path } = await tempLedger();
+    let releaseCall: (value: unknown) => void = () => undefined;
+    let markStarted: () => void = () => undefined;
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve;
+    });
+    const first = triageCases([onlyCase([makeAlert()])], {
+      ledgerPath: path,
+      transport: () =>
+        new Promise((resolve) => {
+          releaseCall = resolve;
+          markStarted();
+        }),
+    });
+    try {
+      await started;
+      let secondCalls = 0;
+      await expect(
+        triageCases([onlyCase([makeAlert({ host: "other.example.test", id: "other-1" })])], {
+          ledgerPath: path,
+          transport: () => {
+            secondCalls += 1;
+            return Promise.resolve(decisionBody("other-1", "needs_review"));
+          },
+        }),
+      ).rejects.toThrow(LedgerLocked);
+      expect(secondCalls).toBe(0);
+    } finally {
+      releaseCall(decisionBody("beat-1", "needs_review"));
+      await first;
+      await rm(dir, { force: true, recursive: true });
+    }
+  });
+
+  it("releases the lock after success, failure, and an exhausted budget", async () => {
+    const { dir, path } = await tempLedger();
+    try {
+      const first = await triageCases([onlyCase([makeAlert()])], {
+        ledgerPath: path,
+        transport: () => Promise.resolve(decisionBody("beat-1", "needs_review")),
+      });
+      expect(first.lines[0]?.reason).toBeNull();
+      await expectMissing(ledgerLockPath(path));
+      const second = await triageCases(
+        [onlyCase([makeAlert({ host: "second.example.test", id: "beat-2" })])],
+        {
+          ledgerPath: path,
+          transport: () => Promise.resolve(decisionBody("beat-2", "needs_review")),
+        },
+      );
+      expect(second.lines[0]?.reason).toBeNull();
+
+      const failed = await triageCases(
+        [onlyCase([makeAlert({ host: "third.example.test", id: "beat-3" })])],
+        {
+          ledgerPath: path,
+          transport: () => Promise.reject(new Error("socket down")),
+        },
+      );
+      expect(failed.lines[0]?.reason).toBe("error");
+      await expectMissing(ledgerLockPath(path));
+
+      const now = new Date("2026-12-16T03:00:00.000Z");
+      await writeFile(
+        path,
+        `${JSON.stringify({
+          calls: [
+            {
+              at: now.toISOString(),
+              calls: MONTH_CALL_CAP,
+              cost_ticks: 1,
+              model: TRIAGE_MODEL_ID,
+            },
+          ],
+          version: 1,
+        })}\n`,
+      );
+      const exhausted = await triageCases([onlyCase([makeAlert()])], {
+        ledgerPath: path,
+        now: () => now,
+        transport: () => Promise.resolve(decisionBody("beat-1", "needs_review")),
+      });
+      expect(exhausted.calls).toBe(0);
+      expect(exhausted.lines[0]?.reason).toBe("budget_exhausted");
+      await expectMissing(ledgerLockPath(path));
+      const stillLocked = triageCases([onlyCase([makeAlert()])], {
+        ledgerPath: path,
+        now: () => now,
+        transport: () => Promise.resolve(decisionBody("beat-1", "needs_review")),
+      });
+      await expect(stillLocked).resolves.toMatchObject({
+        lines: [{ reason: "budget_exhausted" }],
+      });
+    } finally {
+      await rm(dir, { force: true, recursive: true });
+    }
+  });
+
+  it("releases the lock when triage throws", async () => {
+    const { dir, path } = await tempLedger();
+    try {
+      let calls = 0;
+      await expect(
+        triageCases([onlyCase([makeAlert()])], {
+          ledgerPath: path,
+          now: () => {
+            throw new Error("clock failed");
+          },
+          transport: () => {
+            calls += 1;
+            return Promise.resolve(decisionBody("beat-1", "needs_review"));
+          },
+        }),
+      ).rejects.toThrow("clock failed");
+      expect(calls).toBe(0);
+      await expectMissing(ledgerLockPath(path));
+    } finally {
+      await rm(dir, { force: true, recursive: true });
+    }
+  });
+
+  it("releases the lock on SIGINT and SIGTERM without exiting the process", async () => {
+    const { dir, path } = await tempLedger();
+    const before = new Set(process.listeners("SIGINT"));
+    let status: number | undefined;
+    const release = await acquireLedgerLock(path, {
+      exit: (code) => {
+        status = code;
+      },
+    });
+    try {
+      const added = process.listeners("SIGINT").filter((listener) => !before.has(listener)) as ((
+        ...args: unknown[]
+      ) => void)[];
+      expect(added).toHaveLength(1);
+      const handler = added[0];
+      if (handler === undefined) {
+        throw new Error("missing SIGINT handler");
+      }
+      handler();
+      await release();
+      expect(status).toBe(130);
+      await expectMissing(ledgerLockPath(path));
+    } finally {
+      await release();
+      await rm(dir, { force: true, recursive: true });
+    }
+
+    const again = await tempLedger();
+    const termBefore = new Set(process.listeners("SIGTERM"));
+    let termStatus: number | undefined;
+    const releaseTerm = await acquireLedgerLock(again.path, {
+      exit: (code) => {
+        termStatus = code;
+      },
+    });
+    try {
+      const added = process
+        .listeners("SIGTERM")
+        .filter((listener) => !termBefore.has(listener)) as ((...args: unknown[]) => void)[];
+      expect(added).toHaveLength(1);
+      const handler = added[0];
+      if (handler === undefined) {
+        throw new Error("missing SIGTERM handler");
+      }
+      handler();
+      await releaseTerm();
+      expect(termStatus).toBe(143);
+      await expectMissing(ledgerLockPath(again.path));
+    } finally {
+      await releaseTerm();
+      await rm(again.dir, { force: true, recursive: true });
     }
   });
 });
@@ -737,6 +958,207 @@ describe("triage CLI", () => {
       expect(ticksFromTokens(1, 1)).toBe(BigInt(INPUT_TICKS_PER_TOKEN + OUTPUT_TICKS_PER_TOKEN));
     } finally {
       globalThis.fetch = realFetch;
+      await rm(dir, { force: true, recursive: true });
+    }
+  });
+
+  it("scores a saved triage file the same way as the in-process compare", async () => {
+    const { dir, path } = await tempLedger();
+    const fromPath = join(dir, "triage.jsonl");
+    const realFetch = globalThis.fetch;
+    const fetches = { count: 0 };
+    globalThis.fetch = blockNetwork(fetches);
+    const ledgerDir = join(repoRoot, ".verdictrace");
+    await rm(ledgerDir, { force: true, recursive: true });
+    try {
+      const triage = capture();
+      expect(await runCli(["triage", groupPath, "--ledger", path], triage.io, LIVE_ENV)).toBe(0);
+      await writeFile(fromPath, triage.stdout());
+      const lines = triage
+        .stdout()
+        .trimEnd()
+        .split("\n")
+        .map((line) => JSON.parse(line) as TriageLine);
+      const batch = await loadJsonlFile(groupPath);
+      const cases = groupAlerts(batch.alerts);
+      const labels = loadLabels(await readFile(labelsPath, "utf8"));
+      expect(labels.ok).toBe(true);
+      if (!labels.ok) {
+        return;
+      }
+      const calls = lines.reduce((sum, line) => sum + line.attempts, 0);
+      const expected = `${formatCompareReport(compareTriage(lines, cases, labels.labels, calls)).join("\n")}\n`;
+
+      const scored = capture();
+      const code = await runCli(
+        ["compare", groupPath, "--from", fromPath, "--labels", labelsPath],
+        scored.io,
+        LIVE_ENV,
+      );
+      expect(code).toBe(0);
+      expect(fetches.count).toBe(0);
+      expect(scored.stdout()).toBe(expected);
+      expect(scored.stdout()).toContain(
+        "column=rules agreement=80.0% agreed=16 compared=20 missing=0 false_negatives=0",
+      );
+      expect(scored.stderr()).toContain("scored saved triage; no model call was made");
+      await expectMissing(join(ledgerDir, "ledger.json"));
+      await expectMissing(ledgerLockPath(join(ledgerDir, "ledger.json")));
+
+      const again = capture();
+      expect(
+        await runCli(
+          ["compare", groupPath, "--labels", labelsPath, "--ledger", join(dir, "again.json")],
+          again.io,
+          {},
+        ),
+      ).toBe(0);
+      const comparable = (text: string): string[] =>
+        text
+          .trimEnd()
+          .split("\n")
+          .filter((line) => !line.startsWith("cost_usd="));
+      expect(comparable(scored.stdout())).toEqual(comparable(again.stdout()));
+      expect(again.stdout()).toContain("calls=20");
+      expect(scored.stdout()).toContain("calls=20");
+
+      const mixed = capture();
+      expect(
+        await runCli(
+          ["compare", groupPath, "--from", fromPath, "--labels", labelsPath, "--live"],
+          mixed.io,
+          LIVE_ENV,
+        ),
+      ).toBe(2);
+      expect(mixed.stderr()).toContain("compare --live makes a fresh set of live calls");
+      expect(fetches.count).toBe(0);
+
+      const help = capture();
+      expect(await runCli(["--help"], help.io, {})).toBe(0);
+      expect(help.stdout()).toContain("--from <triage.jsonl>");
+      expect(help.stdout()).toContain("compare --live makes a fresh set of live calls");
+    } finally {
+      globalThis.fetch = realFetch;
+      await rm(dir, { force: true, recursive: true });
+      await rm(ledgerDir, { force: true, recursive: true });
+    }
+  });
+
+  it("refuses a live run when the ledger is empty, whitespace, corrupt, unreadable, or inconsistent", async () => {
+    const { dir, path } = await tempLedger();
+    const realFetch = globalThis.fetch;
+    const fetches = { count: 0 };
+    globalThis.fetch = blockNetwork(fetches);
+    try {
+      const cases: { contents: string; needle: string }[] = [
+        { contents: "", needle: "refusing to reset the monthly cap" },
+        { contents: " \n\t", needle: "refusing to reset the monthly cap" },
+        { contents: "{", needle: "corrupt" },
+        { contents: ledgerDocument("2026-02-31T00:00:00.000Z"), needle: "inconsistent" },
+        { contents: ledgerDocument("2026-01-01T00:30:00.000+05:00"), needle: "inconsistent" },
+      ];
+      for (const item of cases) {
+        await writeFile(path, item.contents);
+        const captured = capture();
+        const code = await runCli(
+          ["triage", groupPath, "--live", "--ledger", path],
+          captured.io,
+          LIVE_ENV,
+        );
+        expect(code).toBe(1);
+        expect(captured.stdout()).toBe("");
+        expect(captured.stderr()).toContain(item.needle);
+        expect(captured.stderr()).toContain("No model call was made.");
+        expect(await readFile(path, "utf8")).toBe(item.contents);
+        await expectMissing(ledgerLockPath(path));
+      }
+
+      const asDirectory = join(dir, "ledger-dir");
+      await mkdir(asDirectory);
+      const unreadable = capture();
+      expect(
+        await runCli(
+          ["triage", groupPath, "--live", "--ledger", asDirectory],
+          unreadable.io,
+          LIVE_ENV,
+        ),
+      ).toBe(1);
+      expect(unreadable.stdout()).toBe("");
+      expect(unreadable.stderr()).toContain("cannot be read");
+      expect(fetches.count).toBe(0);
+    } finally {
+      globalThis.fetch = realFetch;
+      await rm(dir, { force: true, recursive: true });
+    }
+  });
+
+  it("starts a fresh month when the ledger file is missing", async () => {
+    const { dir } = await tempLedger();
+    const alerts = join(dir, "one.jsonl");
+    const missing = join(dir, "missing.json");
+    const emptyCalls = join(dir, "empty-calls.json");
+    await writeFile(alerts, ONE_ALERT);
+    await writeFile(emptyCalls, `${JSON.stringify({ calls: [], version: 1 })}\n`);
+    const realFetch = globalThis.fetch;
+    const fetches = { count: 0 };
+    globalThis.fetch = () => {
+      fetches.count += 1;
+      return Promise.resolve(
+        new Response(JSON.stringify(decisionBody("good-1", "needs_review")), { status: 200 }),
+      );
+    };
+    try {
+      const created = capture();
+      expect(
+        await runCli(["triage", alerts, "--live", "--ledger", missing], created.io, LIVE_ENV),
+      ).toBe(0);
+      expect(fetches.count).toBe(1);
+      expect(created.stderr()).not.toContain(KEY);
+      const ledger = JSON.parse(await readFile(missing, "utf8")) as {
+        calls: { calls: number }[];
+        version: number;
+      };
+      expect(ledger.version).toBe(1);
+      expect(ledger.calls).toHaveLength(1);
+      expect(ledger.calls[0]?.calls).toBe(1);
+      await expectMissing(ledgerLockPath(missing));
+
+      const present = capture();
+      expect(
+        await runCli(["triage", alerts, "--live", "--ledger", emptyCalls], present.io, LIVE_ENV),
+      ).toBe(0);
+      expect(fetches.count).toBe(2);
+      const reused = JSON.parse(await readFile(emptyCalls, "utf8")) as { calls: unknown[] };
+      expect(reused.calls).toHaveLength(1);
+      await expectMissing(ledgerLockPath(emptyCalls));
+    } finally {
+      globalThis.fetch = realFetch;
+      await rm(dir, { force: true, recursive: true });
+    }
+  });
+
+  it("fails a second live run closed while the ledger lock is held", async () => {
+    const { dir, path } = await tempLedger();
+    const release = await acquireLedgerLock(path);
+    const realFetch = globalThis.fetch;
+    const fetches = { count: 0 };
+    globalThis.fetch = blockNetwork(fetches);
+    try {
+      const captured = capture();
+      const code = await runCli(
+        ["triage", groupPath, "--live", "--ledger", path],
+        captured.io,
+        LIVE_ENV,
+      );
+      expect(code).toBe(1);
+      expect(fetches.count).toBe(0);
+      expect(captured.stdout()).toBe("");
+      expect(captured.stderr()).toContain("ledger is locked");
+      expect(captured.stderr()).toContain("manually");
+      expect(captured.stderr()).toContain("No model call was made.");
+    } finally {
+      globalThis.fetch = realFetch;
+      await release();
       await rm(dir, { force: true, recursive: true });
     }
   });

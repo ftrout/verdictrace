@@ -25,7 +25,7 @@ const USAGE = [
   "  group <file> [--window <minutes>] [--baseline]",
   "  score <file> --labels <file> [--window <minutes>]",
   "  triage <file> [--window <minutes>] [--live] [--api-key-file <path>] [--ledger <path>]",
-  "  compare <file> --labels <file> [--window <minutes>] [--live] [--api-key-file <path>] [--ledger <path>]",
+  "  compare <file> --labels <file> [--from <triage.jsonl>] [--window <minutes>] [--live] [--api-key-file <path>] [--ledger <path>]",
   "",
   "normalize writes one JSON alert per line to stdout, then a summary count on stderr.",
   "group writes one JSON case per line to stdout. The summary (alerts in, cases out, and the reduction) goes to stderr.",
@@ -34,9 +34,16 @@ const USAGE = [
   "Mock mode is the default and does not contact the network. It replays fixtures/mocks/triage-v0.jsonl.",
   "A live call needs both --live and VERDICTRACE_LIVE=1, and a key in VERDICTRACE_XAI_API_KEY or --api-key-file.",
   "compare scores the rules verdict, the raw model verdict, and the final verdict against a labels file.",
+  "compare --from <triage.jsonl> scores that saved triage output and does not call the model.",
+  "compare --live makes a fresh set of live calls. It runs triage again and does not read a saved file.",
+  "Do not pass --live, --ledger, or --api-key-file together with --from.",
+  "A run holds an exclusive lock next to the ledger. A second run exits 1 and makes no call.",
+  "Remove a stale lock file by hand after confirming no verdictrace process is running.",
+  "An existing ledger that is empty, whitespace, corrupt, inconsistent, or unreadable fails a live run before any call.",
+  "Only a missing ledger starts a fresh month. Deleting the ledger resets the local count.",
   "Rejected alert records are written to stderr and do not stop normalize, group, triage, or compare.",
-  "A labels file that cannot be parsed exits 1 without a score.",
-  "Exit code 0 means the input files were read. Exit code 1 means a file could not be read, a live key was missing, or a timestamp's time bucket falls outside ISO-8601 years 0000-9999.",
+  "A labels file or saved triage file that cannot be parsed exits 1 without a score.",
+  "Exit code 0 means the input files were read. Exit code 1 means a file could not be read, a live key was missing, a live run refused the ledger or its lock, or a timestamp's time bucket falls outside ISO-8601 years 0000-9999.",
   "That timestamp is rejected and not clamped, because clamping would put the alert in a different window.",
   "Exit code 2 means the command line was not understood, or --live was set without VERDICTRACE_LIVE=1.",
   "",
@@ -211,6 +218,7 @@ function parseTriageCommand(args: readonly string[], kind: "compare" | "triage")
   let filePath: string | undefined;
   let labelsPath: string | undefined;
   let ledgerPath: string | undefined;
+  let fromPath: string | undefined;
   let apiKeyFile: string | undefined;
   let windowMinutes = DEFAULT_WINDOW_MINUTES;
   let live = false;
@@ -219,6 +227,7 @@ function parseTriageCommand(args: readonly string[], kind: "compare" | "triage")
   let sawLedger = false;
   let sawKey = false;
   let sawLabels = false;
+  let sawFrom = false;
 
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index];
@@ -250,6 +259,19 @@ function parseTriageCommand(args: readonly string[], kind: "compare" | "triage")
         return { kind: "usage" };
       }
       windowMinutes = parsed;
+      index = taken.next;
+      continue;
+    }
+    if (arg === "--from" || arg.startsWith("--from=")) {
+      if (kind !== "compare" || sawFrom) {
+        return { kind: "usage" };
+      }
+      sawFrom = true;
+      const taken = takeValue(arg, "--from", args, index);
+      if (taken === undefined) {
+        return { kind: "usage" };
+      }
+      fromPath = taken.value;
       index = taken.next;
       continue;
     }
@@ -307,9 +329,13 @@ function parseTriageCommand(args: readonly string[], kind: "compare" | "triage")
   if (kind === "compare" && labelsPath === undefined) {
     return { kind: "usage" };
   }
+  if (fromPath !== undefined && (live || apiKeyFile !== undefined || ledgerPath !== undefined)) {
+    return { kind: "usage" };
+  }
   return {
     apiKeyFile,
     filePath,
+    fromPath,
     kind,
     labelsPath,
     ledgerPath,

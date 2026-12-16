@@ -1,8 +1,10 @@
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { mkdir, open, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 
 import { z } from "zod";
 
+import { escapeControlChars } from "../load/normalize.js";
 import {
   MONTH_CALL_CAP,
   MONTH_COST_TICKS,
@@ -13,7 +15,11 @@ import {
 
 const entrySchema = z.strictObject({
   at: z.string().regex(/^\d{4}-\d{2}-\d{2}T/),
-  calls: z.number().int().positive(),
+  calls: z
+    .number()
+    .int()
+    .positive()
+    .refine((value) => Number.isSafeInteger(value), "call count is out of range"),
   cost_ticks: z
     .number()
     .int()
@@ -30,11 +36,50 @@ const ledgerSchema = z.strictObject({
 type LedgerEntry = z.infer<typeof entrySchema>;
 type LedgerFile = z.infer<typeof ledgerSchema>;
 
+export type LedgerProblem = "corrupt" | "empty" | "inconsistent" | "unreadable";
+
+const LEDGER_MESSAGES: Record<LedgerProblem, string> = {
+  corrupt: "ledger file is corrupt; refusing to continue. No model call was made.",
+  empty: "ledger file is empty; refusing to reset the monthly cap. No model call was made.",
+  inconsistent: "ledger month data is inconsistent; refusing to continue. No model call was made.",
+  unreadable: "ledger file cannot be read. No model call was made.",
+};
+
 export class LedgerUnavailable extends Error {
-  constructor() {
-    super("ledger unreadable");
+  readonly problem: LedgerProblem;
+
+  constructor(problem: LedgerProblem) {
+    super(LEDGER_MESSAGES[problem]);
     this.name = "LedgerUnavailable";
+    this.problem = problem;
   }
+}
+
+export class LedgerLocked extends Error {
+  constructor(lockPath: string, detail: string) {
+    super(
+      `ledger is locked (${escapeControlChars(detail)}). No model call was made. If no other verdictrace process is running, remove ${escapeControlChars(lockPath)} manually and retry.`,
+    );
+    this.name = "LedgerLocked";
+  }
+}
+
+export function ledgerLockPath(ledgerPath: string): string {
+  return `${ledgerPath}.lock`;
+}
+
+type LockHooks = {
+  exit?: (code: number) => void;
+};
+
+function nodeErrorCode(error: unknown): string | undefined {
+  if (typeof error === "object" && error !== null && "code" in error) {
+    const code = error.code;
+    if (typeof code === "string") {
+      return code;
+    }
+  }
+  return undefined;
 }
 
 function monthPrefix(date: Date): string {
@@ -45,31 +90,54 @@ function emptyFile(): LedgerFile {
   return { calls: [], version: 1 };
 }
 
+// A timestamp counts toward the UTC month named by its prefix. An offset that
+// falls in a different UTC month would under-count that month, so it is refused.
+function assertConsistent(file: LedgerFile): void {
+  const totals = new Map<string, { calls: number; ticks: bigint }>();
+  for (const entry of file.calls) {
+    const parsed = new Date(entry.at);
+    if (!Number.isFinite(parsed.getTime())) {
+      throw new LedgerUnavailable("inconsistent");
+    }
+    const prefix = entry.at.slice(0, 7);
+    if (parsed.toISOString().slice(0, 7) !== prefix) {
+      throw new LedgerUnavailable("inconsistent");
+    }
+    const current = totals.get(prefix) ?? { calls: 0, ticks: 0n };
+    const calls = current.calls + entry.calls;
+    const ticks = current.ticks + BigInt(entry.cost_ticks);
+    if (!Number.isSafeInteger(calls) || ticks > BigInt(Number.MAX_SAFE_INTEGER)) {
+      throw new LedgerUnavailable("inconsistent");
+    }
+    totals.set(prefix, { calls, ticks });
+  }
+}
+
 async function readLedger(path: string): Promise<LedgerFile> {
   let text: string;
   try {
     text = await readFile(path, "utf8");
   } catch (error) {
-    const code =
-      typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
-    if (code === "ENOENT") {
+    if (nodeErrorCode(error) === "ENOENT") {
       return emptyFile();
     }
-    throw new LedgerUnavailable();
+    throw new LedgerUnavailable("unreadable");
   }
-  if (text.trim().length === 0) {
-    return emptyFile();
+  const body = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+  if (body.trim().length === 0) {
+    throw new LedgerUnavailable("empty");
   }
   let parsed: unknown;
   try {
-    parsed = JSON.parse(text) as unknown;
+    parsed = JSON.parse(body) as unknown;
   } catch {
-    throw new LedgerUnavailable();
+    throw new LedgerUnavailable("corrupt");
   }
   const result = ledgerSchema.safeParse(parsed);
   if (!result.success) {
-    throw new LedgerUnavailable();
+    throw new LedgerUnavailable("corrupt");
   }
+  assertConsistent(result.data);
   return result.data;
 }
 
@@ -82,6 +150,113 @@ async function writeLedger(path: string, file: LedgerFile): Promise<void> {
   } catch (error) {
     await rm(temporary, { force: true });
     throw error;
+  }
+}
+
+const LOCK_AT = /^at=(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)$/;
+const LOCK_PID = /^pid=([0-9]+)$/;
+
+async function describeLock(lockPath: string): Promise<string> {
+  try {
+    const text = await readFile(lockPath, "utf8");
+    let pid: string | undefined;
+    let at: string | undefined;
+    for (const line of text.split(/\r?\n/)) {
+      const pidMatch = LOCK_PID.exec(line);
+      if (pidMatch?.[1] !== undefined) {
+        pid = pidMatch[1];
+      }
+      const atMatch = LOCK_AT.exec(line);
+      if (atMatch?.[1] !== undefined) {
+        at = atMatch[1];
+      }
+    }
+    if (pid !== undefined && at !== undefined) {
+      return `pid ${pid} since ${at}`;
+    }
+  } catch {
+    return "an unreadable lock file";
+  }
+  return "an existing lock file";
+}
+
+function stopProcess(code: number): void {
+  process.exit(code);
+}
+
+// The lock file is created with O_EXCL and is never stolen. A crash or SIGKILL
+// leaves it in place; the operator removes it by hand.
+export async function acquireLedgerLock(
+  ledgerPath: string,
+  hooks: LockHooks = {},
+): Promise<() => Promise<void>> {
+  const lockPath = ledgerLockPath(ledgerPath);
+  const exit = hooks.exit ?? stopProcess;
+  await mkdir(dirname(lockPath), { recursive: true });
+  const at = new Date().toISOString();
+  const body = `pid=${process.pid}\nat=${at}\n`;
+  let handle: Awaited<ReturnType<typeof open>>;
+  try {
+    handle = await open(lockPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
+  } catch (error) {
+    if (nodeErrorCode(error) === "EEXIST") {
+      throw new LedgerLocked(lockPath, await describeLock(lockPath));
+    }
+    throw new LedgerUnavailable("unreadable");
+  }
+  try {
+    await handle.writeFile(body, { encoding: "utf8" });
+    await handle.close();
+  } catch (error) {
+    await handle.close().catch(() => undefined);
+    await rm(lockPath, { force: true });
+    throw error;
+  }
+
+  let onSigint: () => void = () => undefined;
+  let onSigterm: () => void = () => undefined;
+  const detach = (): void => {
+    process.off("SIGINT", onSigint);
+    process.off("SIGTERM", onSigterm);
+  };
+  let releasePromise: Promise<void> | undefined;
+  const release = (): Promise<void> => {
+    if (releasePromise !== undefined) {
+      return releasePromise;
+    }
+    detach();
+    releasePromise = removeOwnedLock(lockPath, body);
+    return releasePromise;
+  };
+  onSigint = (): void => {
+    void release().finally(() => {
+      exit(130);
+    });
+  };
+  onSigterm = (): void => {
+    void release().finally(() => {
+      exit(143);
+    });
+  };
+  process.on("SIGINT", onSigint);
+  process.on("SIGTERM", onSigterm);
+  return release;
+}
+
+async function removeOwnedLock(lockPath: string, body: string): Promise<void> {
+  try {
+    const current = await readFile(lockPath, "utf8");
+    if (current !== body) {
+      return;
+    }
+    await rm(lockPath);
+  } catch (error) {
+    if (nodeErrorCode(error) === "ENOENT") {
+      return;
+    }
+    process.stderr.write(
+      "ledger lock could not be removed. If no verdictrace process is running, delete the lock file manually.\n",
+    );
   }
 }
 
@@ -163,7 +338,7 @@ export class Ledger {
       this.monthCalls -= 1;
       this.monthTicks -= estimate;
       this.stopped = true;
-      throw new LedgerUnavailable();
+      throw new LedgerUnavailable("unreadable");
     }
     return true;
   }

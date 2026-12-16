@@ -3,7 +3,7 @@ import type { BuiltCase } from "../group/cases.js";
 import { flagsFromRuleIds } from "../policy/decide.js";
 import { policy, type PolicySource } from "../policy/engine.js";
 import type { Decision, DecisionFlag } from "../schema/decision.js";
-import { Ledger, LedgerUnavailable } from "./budget.js";
+import { acquireLedgerLock, Ledger, LedgerUnavailable } from "./budget.js";
 import {
   formatUsdFromTicks,
   REQUEST_TIMEOUT_MS,
@@ -69,6 +69,7 @@ export type TriageOptions = {
 
 export type TriageBatch = {
   calls: number;
+  ledgerError: string | null;
   ledgerOk: boolean;
   lines: TriageLine[];
 };
@@ -248,6 +249,18 @@ export async function triageCases(
   cases: readonly BuiltCase[],
   options: TriageOptions,
 ): Promise<TriageBatch> {
+  const release = await acquireLedgerLock(options.ledgerPath);
+  try {
+    return await triageWithLedger(cases, options);
+  } finally {
+    await release();
+  }
+}
+
+async function triageWithLedger(
+  cases: readonly BuiltCase[],
+  options: TriageOptions,
+): Promise<TriageBatch> {
   const now = options.now ?? ((): Date => new Date());
   let ledger: Ledger;
   try {
@@ -256,6 +269,7 @@ export async function triageCases(
     if (error instanceof LedgerUnavailable) {
       return {
         calls: 0,
+        ledgerError: error.message,
         ledgerOk: false,
         lines: cases.map((item) => {
           const proposal = proposeBaseline(item.alerts);
@@ -296,7 +310,7 @@ export async function triageCases(
     }
     lines.push(await triageOne(item, ledger, options, stopped));
   }
-  return { calls: ledger.calls, ledgerOk: true, lines };
+  return { calls: ledger.calls, ledgerError: null, ledgerOk: true, lines };
 }
 
 export function liveTransport(apiKey: string, fetchImpl: typeof fetch = fetch): Transport {
