@@ -298,6 +298,39 @@ describe("baseline rules", () => {
     expect(right.raw).toEqual({ z: "instructions" });
   });
 
+  it("ignores URL userinfo and requires a whole-word lab heartbeat", () => {
+    for (const url of [
+      "http://user:pw@host.example.test/path",
+      "https://system:secret@files.example.test/a",
+      "ftp://assistant:x@drop.example.test",
+    ]) {
+      const alert = makeAlert({ raw: { url } });
+      expect({ url, verdict: proposeBaseline([alert]).verdict }).toEqual({
+        url,
+        verdict: "likely_benign",
+      });
+    }
+
+    const prefixed = makeAlert({ raw: { note: "user: hello" } });
+    const prefixedProposal = proposeBaseline([prefixed]);
+    expect(prefixedProposal.verdict).toBe("needs_review");
+    expect(prefixedProposal.rule_ids).toContain("instruction-like-text");
+
+    expect(proposeBaseline([makeAlert({ signature: "Lab Heartbeat" })]).verdict).toBe(
+      "likely_benign",
+    );
+    expect(proposeBaseline([makeAlert()]).verdict).toBe("likely_benign");
+
+    for (const signature of ["Collab Heartbeat", "Slab Heartbeat"]) {
+      const proposal = proposeBaseline([makeAlert({ signature, severity: "low" })]);
+      expect({ signature, verdict: proposal.verdict }).toEqual({
+        signature,
+        verdict: "needs_review",
+      });
+      expect(proposal.rule_ids).not.toContain("benign-heartbeat");
+    }
+  });
+
   it("reviews an empty alert list", () => {
     expect(proposeBaseline([])).toEqual({
       auto_close: false,
