@@ -8,13 +8,14 @@ import { LoaderIoError, loadJsonlFile, readUtf8File } from "../load/jsonl.js";
 import { escapeControlChars, type LoadBatch } from "../load/normalize.js";
 import { stableStringify } from "../stable-json.js";
 import { formatTriageSummary, liveTransport, triageCases, type TriageBatch } from "./client.js";
-import { compareTriage, formatCompareReport } from "./compare.js";
+import { compareTriage, formatCompareReport, loadTriageLines, recordedCalls } from "./compare.js";
 import { MockFileError, defaultMockPath, loadMockFile, mockTransport } from "./mock.js";
 import { redactSecrets } from "./redact.js";
 
 export type TriageCommand = {
   apiKeyFile: string | undefined;
   filePath: string;
+  fromPath: string | undefined;
   labelsPath: string | undefined;
   ledgerPath: string | undefined;
   live: boolean;
@@ -109,9 +110,17 @@ function writeLines(io: CliIo, batch: TriageBatch, rejected: number): void {
     io.stdout(`${stableStringify(line)}\n`);
   }
   if (!batch.ledgerOk) {
-    io.stderr("ledger cannot be read; no model call was made\n");
+    io.stderr(`${batch.ledgerError ?? "ledger cannot be read; no model call was made"}\n`);
   }
   io.stderr(`${formatTriageSummary(batch.lines, rejected, batch.calls)}\n`);
+}
+
+function refuseLiveLedger(io: CliIo, batch: TriageBatch, live: boolean): number | undefined {
+  if (!live || batch.ledgerOk) {
+    return undefined;
+  }
+  io.stderr(`${batch.ledgerError ?? "ledger cannot be read; no model call was made"}\n`);
+  return 1;
 }
 
 export async function executeTriage(
@@ -138,6 +147,10 @@ export async function executeTriage(
       transport,
       ...(knownKey !== undefined ? { knownKey } : {}),
     });
+    const refused = refuseLiveLedger(io, result, mode.kind === "live");
+    if (refused !== undefined) {
+      return refused;
+    }
     writeLines(io, result, loaded.batch.rejected.length);
     writeRejections(io, loaded.batch);
     return 0;
@@ -152,6 +165,55 @@ export async function executeTriage(
   }
 }
 
+async function executeCompareFrom(command: TriageCommand, io: CliIo): Promise<number> {
+  if (command.labelsPath === undefined || command.fromPath === undefined) {
+    return 2;
+  }
+  let labelsText: string;
+  let triageText: string;
+  let loaded: { batch: LoadBatch; cases: BuiltCase[] } | number;
+  try {
+    labelsText = await readUtf8File(command.labelsPath);
+    triageText = await readUtf8File(command.fromPath);
+    loaded = await loadCases(command, io);
+  } catch (error) {
+    if (error instanceof LoaderIoError) {
+      writeLoaderError(io, error);
+      return 1;
+    }
+    throw error;
+  }
+  if (typeof loaded === "number") {
+    return loaded;
+  }
+  const labels = loadLabels(labelsText);
+  if (!labels.ok) {
+    for (const message of labels.messages) {
+      io.stderr(`${escapeControlChars(message)}\n`);
+    }
+    return 1;
+  }
+  const saved = loadTriageLines(triageText);
+  if (!saved.ok) {
+    for (const message of saved.messages) {
+      io.stderr(`${message}\n`);
+    }
+    return 1;
+  }
+  const calls = recordedCalls(saved.lines);
+  if (calls === undefined) {
+    io.stderr("saved triage file call count is inconsistent. No model call was made.\n");
+    return 1;
+  }
+  const report = compareTriage(saved.lines, loaded.cases, labels.labels, calls);
+  for (const line of formatCompareReport(report)) {
+    io.stdout(`${line}\n`);
+  }
+  io.stderr("scored saved triage; no model call was made\n");
+  writeRejections(io, loaded.batch);
+  return 0;
+}
+
 export async function executeCompare(
   command: TriageCommand,
   io: CliIo,
@@ -159,6 +221,9 @@ export async function executeCompare(
 ): Promise<number> {
   if (command.labelsPath === undefined) {
     return 2;
+  }
+  if (command.fromPath !== undefined) {
+    return executeCompareFrom(command, io);
   }
   const mode = await resolveMode(command, env, io);
   if (typeof mode === "number") {
@@ -197,12 +262,16 @@ export async function executeCompare(
       transport,
       ...(knownKey !== undefined ? { knownKey } : {}),
     });
+    const refused = refuseLiveLedger(io, result, mode.kind === "live");
+    if (refused !== undefined) {
+      return refused;
+    }
     const report = compareTriage(result.lines, loaded.cases, labels.labels, result.calls);
     for (const line of formatCompareReport(report)) {
       io.stdout(`${line}\n`);
     }
     if (!result.ledgerOk) {
-      io.stderr("ledger cannot be read; no model call was made\n");
+      io.stderr(`${result.ledgerError ?? "ledger cannot be read; no model call was made"}\n`);
     }
     io.stderr(`${formatTriageSummary(result.lines, loaded.batch.rejected.length, result.calls)}\n`);
     writeRejections(io, loaded.batch);
