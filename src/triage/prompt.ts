@@ -53,10 +53,6 @@ export function decisionJsonSchema(): Record<string, unknown> {
   return cachedSchema;
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 function alertPayload(alert: Alert): Record<string, unknown> {
   return {
     dest_ip: alert.dest_ip,
@@ -136,44 +132,4 @@ export function buildResponsesRequest(
       },
     },
   };
-}
-
-export function caseKeyFromRequest(body: unknown): string | undefined {
-  if (!isRecord(body) || !Array.isArray(body.input)) {
-    return undefined;
-  }
-  for (const item of body.input) {
-    if (!isRecord(item) || item.role !== "user" || typeof item.content !== "string") {
-      continue;
-    }
-    const content = item.content;
-    const begin = content.indexOf(BEGIN);
-    if (begin < 0) {
-      continue;
-    }
-    const tokenStart = begin + BEGIN.length;
-    const newline = content.indexOf("\n", tokenStart);
-    if (newline < 0) {
-      continue;
-    }
-    const token = content.slice(tokenStart, newline);
-    if (!/^[0-9a-zA-Z_-]{8,}$/.test(token)) {
-      continue;
-    }
-    const endMarker = `\n${END}${token}`;
-    const end = content.indexOf(endMarker, newline + 1);
-    if (end < 0) {
-      continue;
-    }
-    const json = content.slice(newline + 1, end);
-    try {
-      const parsed: unknown = JSON.parse(json);
-      if (isRecord(parsed) && typeof parsed.case_key === "string" && parsed.case_key.length > 0) {
-        return parsed.case_key;
-      }
-    } catch {
-      return undefined;
-    }
-  }
-  return undefined;
 }

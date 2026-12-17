@@ -20,7 +20,8 @@
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "fixtures/mocks"
   ],
   "repository": {
     "type": "git",

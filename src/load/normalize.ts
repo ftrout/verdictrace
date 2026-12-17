@@ -4,11 +4,13 @@ import { z } from "zod";
 
 import {
   alertSchema,
+  ipSchema,
   SEVERITIES,
   type Alert,
   type Provenance,
   type Severity,
 } from "../schema/alert.js";
+import { zodIssues } from "../shared.js";
 import { stableStringify } from "../stable-json.js";
 
 export type RejectedRecord = {
@@ -22,8 +24,6 @@ export type LoadBatch = {
 };
 
 export type NormalizeResult = { ok: true; alert: Alert } | { ok: false; message: string };
-
-const ipSchema = z.union([z.ipv4(), z.ipv6()]);
 
 const ISO_TIMESTAMP =
   /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2})$/;
@@ -91,30 +91,16 @@ function isSeverity(value: string): value is Severity {
   return (SEVERITIES as readonly string[]).includes(value);
 }
 
-function readTrimmedText(
-  record: Record<string, unknown>,
-  paths: readonly string[],
-  field: string,
-): { ok: true; value: string | null } | { ok: false; message: string } {
-  const value = firstPresent(record, paths);
-  if (value === undefined || value === null) {
-    return { ok: true, value: null };
-  }
-  if (typeof value !== "string") {
-    return { ok: false, message: `${field} is not a string` };
-  }
-  const trimmed = value.trim();
-  if (trimmed.length === 0 || trimmed === "-") {
-    return { ok: true, value: null };
-  }
-  return { ok: true, value: trimmed };
-}
+type TextRead = { ok: true; value: string | null } | { ok: false; message: string };
 
-function readExactText(
+// A blank or "-" value is null. `keep: "trimmed"` returns the trimmed text;
+// `keep: "exact"` returns the original string, surrounding spaces included.
+function readText(
   record: Record<string, unknown>,
   paths: readonly string[],
   field: string,
-): { ok: true; value: string | null } | { ok: false; message: string } {
+  keep: "exact" | "trimmed" = "trimmed",
+): TextRead {
   const value = firstPresent(record, paths);
   if (value === undefined || value === null) {
     return { ok: true, value: null };
@@ -126,14 +112,14 @@ function readExactText(
   if (trimmed.length === 0 || trimmed === "-") {
     return { ok: true, value: null };
   }
-  return { ok: true, value };
+  return { ok: true, value: keep === "exact" ? value : trimmed };
 }
 
 function readIp(
   record: Record<string, unknown>,
   paths: readonly string[],
   field: string,
-): { ok: true; value: string | null } | { ok: false; message: string } {
+): TextRead {
   const value = firstPresent(record, paths);
   if (value === undefined || value === null) {
     return { ok: true, value: null };
@@ -153,7 +139,7 @@ function readIp(
 }
 
 function inferSource(record: Record<string, unknown>): "suricata" | "sysmon" | null {
-  const sourcetype = readTrimmedText(record, ["sourcetype"], "sourcetype");
+  const sourcetype = readText(record, ["sourcetype"], "sourcetype");
   if (sourcetype.ok && sourcetype.value !== null) {
     if (/suricata/i.test(sourcetype.value)) {
       return "suricata";
@@ -165,7 +151,7 @@ function inferSource(record: Record<string, unknown>): "suricata" | "sysmon" | n
     return null;
   }
 
-  const eventType = readTrimmedText(record, ["event_type"], "event_type");
+  const eventType = readText(record, ["event_type"], "event_type");
   const hasAlert =
     lookup(record, "alert") !== undefined || lookup(record, "alert.signature") !== undefined;
   if (eventType.ok && eventType.value === "alert" && hasAlert) {
@@ -181,7 +167,7 @@ function inferSource(record: Record<string, unknown>): "suricata" | "sysmon" | n
     return "sysmon";
   }
 
-  const source = readTrimmedText(record, ["source"], "source");
+  const source = readText(record, ["source"], "source");
   if (source.ok && source.value !== null) {
     const named = source.value.toLowerCase();
     if (named === "suricata" || named === "sysmon") {
@@ -505,17 +491,13 @@ export function stabilizeAlertIds(alerts: readonly Alert[]): Alert[] {
 }
 
 function zodMessage(error: z.ZodError): string {
-  return escapeControlChars(
-    error.issues
-      .map((issue) => {
-        const path = issue.path.join(".");
-        return path.length > 0 ? `${path}: ${issue.message}` : issue.message;
-      })
-      .join("; "),
-  );
+  return escapeControlChars(zodIssues(error));
 }
 
-export function normalizeRawRecord(value: unknown, provenance: Provenance): NormalizeResult {
+// The alert keeps `value` itself as `raw`, so only a caller that owns the
+// record may use this (a fresh JSON.parse result, or records it just built).
+// normalizeRawRecord copies the record first and is the public entry point.
+export function normalizeOwnedRecord(value: unknown, provenance: Provenance): NormalizeResult {
   const record = asRecord(value);
   if (record === null) {
     return { ok: false, message: "record must be a JSON object" };
@@ -535,11 +517,11 @@ export function normalizeRawRecord(value: unknown, provenance: Provenance): Norm
     return timestamp;
   }
 
-  const host = readTrimmedText(record, HOST_PATHS, "host");
+  const host = readText(record, HOST_PATHS, "host");
   if (!host.ok) {
     return host;
   }
-  const user = readTrimmedText(record, USER_PATHS, "user");
+  const user = readText(record, USER_PATHS, "user");
   if (!user.ok) {
     return user;
   }
@@ -551,11 +533,11 @@ export function normalizeRawRecord(value: unknown, provenance: Provenance): Norm
   if (!destIp.ok) {
     return destIp;
   }
-  const signature = readExactText(record, SIGNATURE_PATHS, "signature");
+  const signature = readText(record, SIGNATURE_PATHS, "signature", "exact");
   if (!signature.ok) {
     return signature;
   }
-  const rule = readExactText(record, RULE_PATHS, "rule");
+  const rule = readText(record, RULE_PATHS, "rule", "exact");
   if (!rule.ok) {
     return rule;
   }
@@ -568,11 +550,10 @@ export function normalizeRawRecord(value: unknown, provenance: Provenance): Norm
     return severity;
   }
 
-  const raw = structuredClone(record);
   const content = {
     dest_ip: destIp.value,
     host: host.value,
-    raw,
+    raw: record,
     rule: rule.value,
     severity: severity.value,
     signature: signature.value,
@@ -581,15 +562,33 @@ export function normalizeRawRecord(value: unknown, provenance: Provenance): Norm
     timestamp: timestamp.value,
     user: user.value,
   };
-  const parsed = alertSchema.safeParse({
-    ...content,
+  // Key order matches the schema, so `normalize` output bytes stay the same.
+  const alert: Alert = {
     id: nativeId(record, source) ?? contentFallbackId(content),
-    provenance,
-  });
+    source,
+    timestamp: content.timestamp,
+    host: content.host,
+    user: content.user,
+    src_ip: content.src_ip,
+    dest_ip: content.dest_ip,
+    signature: content.signature,
+    rule: content.rule,
+    severity: content.severity,
+    raw: record,
+    provenance: { source_file: provenance.source_file, line: provenance.line },
+  };
 
+  // Return this object, not the schema copy: that copy drops a "__proto__" key
+  // from raw, and the tamper scan would miss the text stored under it.
+  // The parse still rejects anything the schema does not allow.
+  const parsed = alertSchema.safeParse(alert);
   if (!parsed.success) {
     return { ok: false, message: zodMessage(parsed.error) };
   }
 
-  return { ok: true, alert: parsed.data };
+  return { ok: true, alert };
+}
+
+export function normalizeRawRecord(value: unknown, provenance: Provenance): NormalizeResult {
+  return normalizeOwnedRecord(structuredClone(value), provenance);
 }

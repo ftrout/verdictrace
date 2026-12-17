@@ -2,14 +2,12 @@ import { createHash } from "node:crypto";
 
 import { z } from "zod";
 
-import { severitySchema, type Alert } from "../schema/alert.js";
+import { ipSchema, severitySchema, type Alert } from "../schema/alert.js";
 import { compareText, stableStringify } from "../stable-json.js";
 
 export const DEFAULT_WINDOW_MINUTES = 15;
 
 const MAX_WINDOW_MINUTES = 1_000_000_000;
-
-const ipSchema = z.union([z.ipv4(), z.ipv6()]);
 
 export const caseMemberSchema = z.strictObject({
   count: z.number().int().positive(),
@@ -75,7 +73,12 @@ export class UngroupableTimestampError extends Error {
   }
 }
 
-const isoInstant = z.iso.datetime();
+// Bucket starts must print as ISO-8601 years 0000-9999.
+const MIN_BUCKET_MS = Date.parse("0000-01-01T00:00:00.000Z");
+const MAX_BUCKET_MS = Date.parse("9999-12-31T23:59:59.999Z");
+
+// An alert with its timestamp parsed once, for bucketing and sorting.
+type Timed = { alert: Alert; ms: number };
 
 export function assertWindowMinutes(value: number): void {
   if (!Number.isInteger(value) || value < 1 || value > MAX_WINDOW_MINUTES) {
@@ -94,28 +97,21 @@ export function formatGroupSummary(alertsIn: number, casesOut: number, rejected:
   return `summary alerts_in=${alertsIn} cases_out=${casesOut} rejected=${rejected} reduction=${formatPercent(alertsIn - casesOut, alertsIn)}`;
 }
 
-function bucketStart(alert: Alert, windowMs: number, windowMinutes: number): string {
-  const timestampMs = Date.parse(alert.timestamp);
-  let iso = "";
-  if (Number.isFinite(timestampMs)) {
-    const startMs = Math.floor(timestampMs / windowMs) * windowMs;
-    try {
-      iso = new Date(startMs).toISOString();
-    } catch {
-      iso = "";
-    }
-  }
+function bucketStart(item: Timed, windowMs: number, windowMinutes: number): string {
+  const startMs = Math.floor(item.ms / windowMs) * windowMs;
   // Clamping would attach the alert to a different window. Reject instead.
-  if (!isoInstant.safeParse(iso).success) {
+  if (!Number.isFinite(startMs) || startMs < MIN_BUCKET_MS || startMs > MAX_BUCKET_MS) {
     throw new UngroupableTimestampError(
-      `line ${alert.provenance.line}: timestamp ${alert.timestamp} cannot be grouped with a ${windowMinutes}-minute window because the bucket start is outside ISO-8601 years 0000-9999; rejected, not clamped`,
+      `line ${item.alert.provenance.line}: timestamp ${item.alert.timestamp} cannot be grouped with a ${windowMinutes}-minute window because the bucket start is outside ISO-8601 years 0000-9999; rejected, not clamped`,
     );
   }
-  return iso;
+  return new Date(startMs).toISOString();
 }
 
+// A flat array of strings and nulls has no keys to sort, so plain JSON.stringify
+// gives the same bytes stableStringify did.
 function duplicateKey(alert: Alert): string {
-  return stableStringify([
+  return JSON.stringify([
     alert.source,
     alert.timestamp,
     alert.host,
@@ -128,24 +124,26 @@ function duplicateKey(alert: Alert): string {
   ]);
 }
 
-function compareAlerts(left: Alert, right: Alert): number {
-  const byTime = Date.parse(left.timestamp) - Date.parse(right.timestamp);
+function compareTimed(left: Timed, right: Timed): number {
+  const byTime = left.ms - right.ms;
   if (byTime !== 0) {
     return byTime;
   }
-  const byId = compareText(left.id, right.id);
+  const byId = compareText(left.alert.id, right.alert.id);
   if (byId !== 0) {
     return byId;
   }
-  const byFile = compareText(left.provenance.source_file, right.provenance.source_file);
+  const byFile = compareText(left.alert.provenance.source_file, right.alert.provenance.source_file);
   if (byFile !== 0) {
     return byFile;
   }
-  return left.provenance.line - right.provenance.line;
+  return left.alert.provenance.line - right.alert.provenance.line;
 }
 
+// By instant, not by text: "…00.500Z" sorts before "…00Z" as a string.
+// The loader always writes milliseconds, but groupAlerts accepts any schema-valid alert.
 function compareMembers(left: CaseMember, right: CaseMember): number {
-  const byTime = compareText(left.timestamp, right.timestamp);
+  const byTime = Date.parse(left.timestamp) - Date.parse(right.timestamp);
   if (byTime !== 0) {
     return byTime;
   }
@@ -174,9 +172,9 @@ function toMember(alerts: readonly Alert[]): CaseMember {
   };
 }
 
-function collapseMembers(alerts: readonly Alert[]): CaseMember[] {
+// `ordered` is already sorted by compareTimed.
+function collapseMembers(ordered: readonly Alert[]): CaseMember[] {
   const groups = new Map<string, Alert[]>();
-  const ordered = [...alerts].sort(compareAlerts);
   for (const alert of ordered) {
     const key = duplicateKey(alert);
     const existing = groups.get(key);
@@ -230,11 +228,11 @@ function caseKey(input: CaseKeyInput): string {
 
 function buildCase(
   key: string,
-  alerts: readonly Alert[],
+  timed: Timed[],
   windowMinutes: number,
   windowStart: string,
 ): BuiltCase {
-  const ordered = [...alerts].sort(compareAlerts);
+  const ordered = timed.sort(compareTimed).map((item) => item.alert);
   const earliest = ordered[0];
   const latest = ordered[ordered.length - 1];
   if (earliest === undefined || latest === undefined) {
@@ -262,10 +260,11 @@ export function groupAlerts(alerts: readonly Alert[], options: GroupOptions = {}
   const windowMinutes = options.windowMinutes ?? DEFAULT_WINDOW_MINUTES;
   assertWindowMinutes(windowMinutes);
   const windowMs = windowMinutes * 60_000;
-  const buckets = new Map<string, { alerts: Alert[]; windowStart: string }>();
+  const buckets = new Map<string, { timed: Timed[]; windowStart: string }>();
 
   for (const alert of alerts) {
-    const windowStart = bucketStart(alert, windowMs, windowMinutes);
+    const item: Timed = { alert, ms: Date.parse(alert.timestamp) };
+    const windowStart = bucketStart(item, windowMs, windowMinutes);
     const key = caseKey({
       dest_ip: alert.dest_ip,
       host: alert.host,
@@ -277,15 +276,15 @@ export function groupAlerts(alerts: readonly Alert[], options: GroupOptions = {}
     });
     const existing = buckets.get(key);
     if (existing === undefined) {
-      buckets.set(key, { alerts: [alert], windowStart });
+      buckets.set(key, { timed: [item], windowStart });
     } else {
-      existing.alerts.push(alert);
+      existing.timed.push(item);
     }
   }
 
   const cases: BuiltCase[] = [];
   for (const [key, bucket] of buckets) {
-    cases.push(buildCase(key, bucket.alerts, windowMinutes, bucket.windowStart));
+    cases.push(buildCase(key, bucket.timed, windowMinutes, bucket.windowStart));
   }
   cases.sort((left, right) => {
     const byWindow = compareText(left.view.window_start, right.view.window_start);

@@ -14,7 +14,9 @@ function sortKeys(value: unknown): unknown {
   }
   if (value !== null && typeof value === "object") {
     const record = value as Record<string, unknown>;
-    const sorted: Record<string, unknown> = {};
+    // A null prototype keeps a "__proto__" key as an own property. On a plain
+    // object the assignment would set the prototype and drop that key.
+    const sorted = Object.create(null) as Record<string, unknown>;
     for (const key of Object.keys(record).sort(compareText)) {
       const nested = record[key];
       if (nested !== undefined) {

@@ -30,7 +30,8 @@ export function redactValue(value: unknown, known: string | undefined): unknown 
   }
   if (value !== null && typeof value === "object") {
     const record = value as Record<string, unknown>;
-    const redacted: Record<string, unknown> = {};
+    // Null prototype: a "__proto__" key stays an own property, as in stable-json.
+    const redacted = Object.create(null) as Record<string, unknown>;
     for (const key of Object.keys(record)) {
       redacted[redactKnown(key, known)] = redactValue(record[key], known);
     }

@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-import { proposeBaseline } from "../baseline/rules.js";
+import { proposeBaseline, proposeCase } from "../baseline/rules.js";
 import type { BuiltCase } from "../group/cases.js";
 import type { Alert } from "../schema/alert.js";
 import {
@@ -77,7 +77,7 @@ export function rulesPlusTamper(alerts: readonly Alert[], llm?: unknown): Policy
 
 // Reads the case. Does not change its key, its alerts, or their ids.
 export function decideCase(item: BuiltCase, llm?: unknown): CaseDecision {
-  const proposal = proposeBaseline(item.alerts);
+  const proposal = proposeCase(item);
   const flags = flagsFromRuleIds(proposal.rule_ids);
   const result = policy(proposal.verdict, flags, llm);
   return caseDecisionSchema.parse({

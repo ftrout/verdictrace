@@ -2,6 +2,7 @@ import { z } from "zod";
 
 import { escapeControlChars } from "../load/normalize.js";
 import { formatPercent } from "../group/cases.js";
+import { jsonlRows, zodIssues } from "../shared.js";
 import { VERDICTS, verdictSchema, type Verdict } from "./rules.js";
 
 export const labelSchema = z.strictObject({
@@ -38,7 +39,7 @@ export type ScoreReport = {
   unlabeledCases: number;
 };
 
-function emptyConfusion(): ConfusionCounts {
+export function emptyConfusion(): ConfusionCounts {
   return {
     likely_benign: { likely_benign: 0, likely_malicious: 0, needs_review: 0 },
     likely_malicious: { likely_benign: 0, likely_malicious: 0, needs_review: 0 },
@@ -46,29 +47,11 @@ function emptyConfusion(): ConfusionCounts {
   };
 }
 
-function zodMessage(error: z.ZodError): string {
-  return error.issues
-    .map((issue) => {
-      const path = issue.path.join(".");
-      return path.length > 0 ? `${path}: ${issue.message}` : issue.message;
-    })
-    .join("; ");
-}
-
 export function loadLabels(text: string): LabelLoadFailure | LabelLoadSuccess {
   const messages: string[] = [];
   const labels: Label[] = [];
   const seen = new Set<string>();
-  const body = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
-  const lines = body.split(/\r?\n/);
-
-  for (let index = 0; index < lines.length; index += 1) {
-    const lineNumber = index + 1;
-    const line = lines[index] ?? "";
-    if (line.trim().length === 0) {
-      continue;
-    }
-
+  for (const { line, lineNumber } of jsonlRows(text)) {
     let parsed: unknown;
     try {
       parsed = JSON.parse(line) as unknown;
@@ -80,7 +63,7 @@ export function loadLabels(text: string): LabelLoadFailure | LabelLoadSuccess {
 
     const result = labelSchema.safeParse(parsed);
     if (!result.success) {
-      messages.push(`line ${lineNumber}: ${escapeControlChars(zodMessage(result.error))}`);
+      messages.push(`line ${lineNumber}: ${escapeControlChars(zodIssues(result.error))}`);
       continue;
     }
     if (seen.has(result.data.case_key)) {

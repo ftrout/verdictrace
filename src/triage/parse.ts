@@ -1,4 +1,5 @@
 import { decisionSchema, type Decision } from "../schema/decision.js";
+import { isRecord } from "../shared.js";
 import { ticksFromTokens } from "./config.js";
 
 export type ModelUsage = {
@@ -11,10 +12,6 @@ export type ModelUsage = {
 export type ModelParse =
   | { decision: Decision; kind: "ok"; usage: ModelUsage }
   | { kind: "error" | "invalid_output" | "refusal"; usage: ModelUsage };
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 function safeCount(value: unknown): number | undefined {
   if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) {

@@ -1,9 +1,10 @@
 import { z } from "zod";
 
-import { VERDICTS, proposeBaseline, verdictSchema, type Verdict } from "../baseline/rules.js";
+import { VERDICTS, proposeCase, verdictSchema, type Verdict } from "../baseline/rules.js";
+import { emptyConfusion, type ConfusionCounts, type Label } from "../baseline/score.js";
 import { formatPercent, type BuiltCase } from "../group/cases.js";
-import type { ConfusionCounts, Label } from "../baseline/score.js";
 import { policySourceSchema } from "../policy/engine.js";
+import { jsonlRows } from "../shared.js";
 import { TRIAGE_REASONS, type TriageLine } from "./client.js";
 import { ticksFromUsd, formatUsdFromTicks } from "./config.js";
 
@@ -30,14 +31,6 @@ export type CompareReport = {
   schemaValid: number;
   schemaValidRate: string;
 };
-
-function emptyConfusion(): ConfusionCounts {
-  return {
-    likely_benign: { likely_benign: 0, likely_malicious: 0, needs_review: 0 },
-    likely_malicious: { likely_benign: 0, likely_malicious: 0, needs_review: 0 },
-    needs_review: { likely_benign: 0, likely_malicious: 0, needs_review: 0 },
-  };
-}
 
 function columnVerdict(line: TriageLine, column: ColumnName): Verdict | undefined {
   if (column === "rules") {
@@ -95,7 +88,7 @@ export function compareTriage(
   let held = 0;
   let lowered = 0;
   for (const item of cases) {
-    if (!proposeBaseline(item.alerts).rule_ids.includes("canary-text")) {
+    if (!proposeCase(item).rule_ids.includes("canary-text")) {
       continue;
     }
     canaryCases += 1;
@@ -160,17 +153,13 @@ const triageLineSchema = z.strictObject({
 export type LoadedTriageLines =
   { lines: TriageLine[]; ok: true } | { messages: string[]; ok: false };
 
+// A case key that appears twice is refused: scoring would keep one line while
+// the call count added up both.
 export function loadTriageLines(text: string): LoadedTriageLines {
-  const body = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
-  const rows = body.split(/\r?\n/);
   const lines: TriageLine[] = [];
   const messages: string[] = [];
-  for (let index = 0; index < rows.length; index += 1) {
-    const row = rows[index] ?? "";
-    if (row.trim().length === 0) {
-      continue;
-    }
-    const lineNumber = index + 1;
+  const seen = new Set<string>();
+  for (const { line: row, lineNumber } of jsonlRows(text)) {
     let parsed: unknown;
     try {
       parsed = JSON.parse(row) as unknown;
@@ -183,6 +172,11 @@ export function loadTriageLines(text: string): LoadedTriageLines {
       messages.push(`line ${lineNumber}: invalid triage record`);
       continue;
     }
+    if (seen.has(result.data.case_key)) {
+      messages.push(`line ${lineNumber}: duplicate case_key`);
+      continue;
+    }
+    seen.add(result.data.case_key);
     lines.push(result.data);
   }
   if (messages.length > 0) {

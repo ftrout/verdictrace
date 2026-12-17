@@ -43,7 +43,7 @@ export const RUN_COST_TICKS = BigInt(RUN_COST_USD) * TICKS_PER_USD;
 export const MONTH_COST_TICKS = BigInt(MONTH_COST_USD) * TICKS_PER_USD;
 
 export function utf8Bytes(text: string): number {
-  return new TextEncoder().encode(text).byteLength;
+  return Buffer.byteLength(text, "utf8");
 }
 
 // Upper bound: one billed input token per UTF-8 byte, plus the full output cap.

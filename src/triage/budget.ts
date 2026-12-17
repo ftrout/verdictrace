@@ -1,10 +1,11 @@
 import { constants } from "node:fs";
-import { mkdir, open, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import { dirname } from "node:path";
 
 import { z } from "zod";
 
 import { escapeControlChars } from "../load/normalize.js";
+import { nodeErrorCode } from "../shared.js";
 import {
   MONTH_CALL_CAP,
   MONTH_COST_TICKS,
@@ -33,7 +34,7 @@ const ledgerSchema = z.strictObject({
   version: z.literal(1),
 });
 
-type LedgerEntry = z.infer<typeof entrySchema>;
+export type LedgerEntry = z.infer<typeof entrySchema>;
 type LedgerFile = z.infer<typeof ledgerSchema>;
 
 export type LedgerProblem = "corrupt" | "empty" | "inconsistent" | "unreadable";
@@ -71,16 +72,6 @@ export function ledgerLockPath(ledgerPath: string): string {
 type LockHooks = {
   exit?: (code: number) => void;
 };
-
-function nodeErrorCode(error: unknown): string | undefined {
-  if (typeof error === "object" && error !== null && "code" in error) {
-    const code = error.code;
-    if (typeof code === "string") {
-      return code;
-    }
-  }
-  return undefined;
-}
 
 function monthPrefix(date: Date): string {
   return date.toISOString().slice(0, 7);
@@ -141,16 +132,70 @@ async function readLedger(path: string): Promise<LedgerFile> {
   return result.data;
 }
 
-async function writeLedger(path: string, file: LedgerFile): Promise<void> {
-  await mkdir(dirname(path), { recursive: true });
-  const temporary = `${path}.${process.pid}.tmp`;
-  await writeFile(temporary, `${JSON.stringify(file)}\n`, { encoding: "utf8", mode: 0o600 });
+// Earlier months keep one entry per month and model with the summed calls and
+// cost, dated the first of that month. The current month and any later month
+// keep one entry per call. Totals per month are unchanged, so the caps are too.
+function compactPastMonths(file: LedgerFile, month: string): LedgerFile {
+  const past = new Map<string, LedgerEntry>();
+  const kept: LedgerEntry[] = [];
+  for (const entry of file.calls) {
+    const prefix = entry.at.slice(0, 7);
+    if (prefix >= month) {
+      kept.push(entry);
+      continue;
+    }
+    const key = JSON.stringify([prefix, entry.model]);
+    const total = past.get(key);
+    if (total === undefined) {
+      past.set(key, { ...entry, at: `${prefix}-01T00:00:00.000Z` });
+    } else {
+      total.calls += entry.calls;
+      total.cost_ticks += entry.cost_ticks;
+    }
+  }
+  const compacted = [...past.values()].sort((left, right) =>
+    left.at === right.at ? (left.model < right.model ? -1 : 1) : left.at < right.at ? -1 : 1,
+  );
+  return { calls: [...compacted, ...kept], version: file.version };
+}
+
+async function syncDirectory(path: string): Promise<void> {
+  // Makes the rename durable on POSIX. Some platforms cannot open a directory;
+  // the file itself was already synced, so that is not an error.
   try {
+    const handle = await open(path, constants.O_RDONLY);
+    try {
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+  } catch {
+    return;
+  }
+}
+
+// Write, fsync, then rename, then fsync the directory. A crash leaves either
+// the old ledger or the new one, never an empty file.
+async function writeLedger(path: string, file: LedgerFile): Promise<void> {
+  const temporary = `${path}.${process.pid}.tmp`;
+  try {
+    const handle = await open(
+      temporary,
+      constants.O_CREAT | constants.O_TRUNC | constants.O_WRONLY,
+      0o600,
+    );
+    try {
+      await handle.writeFile(`${JSON.stringify(file)}\n`, { encoding: "utf8" });
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
     await rename(temporary, path);
   } catch (error) {
     await rm(temporary, { force: true });
     throw error;
   }
+  await syncDirectory(dirname(path));
 }
 
 const LOCK_AT = /^at=(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)$/;
@@ -260,6 +305,9 @@ async function removeOwnedLock(lockPath: string, body: string): Promise<void> {
   }
 }
 
+// A reservation is the ledger entry written for one call before it is made.
+export type Reservation = { entry: LedgerEntry; estimate: bigint };
+
 export class Ledger {
   readonly path: string;
   readonly now: () => Date;
@@ -270,15 +318,20 @@ export class Ledger {
   private monthCalls: number;
   private monthTicks: bigint;
   private runTicks = 0n;
+  private directoryReady = false;
+  // reserve and reconcile run one at a time, so the ledger file is never
+  // written twice at once. A reservation still uses the estimate; the actual
+  // cost replaces it in reconcile. A run therefore makes one call at a time.
+  private queue: Promise<unknown> = Promise.resolve();
 
   private constructor(path: string, now: () => Date, file: LedgerFile) {
     this.path = path;
     this.now = now;
-    this.file = file;
     this.month = monthPrefix(now());
+    this.file = compactPastMonths(file, this.month);
     let calls = 0;
     let ticks = 0n;
-    for (const entry of file.calls) {
+    for (const entry of this.file.calls) {
       if (!entry.at.startsWith(this.month)) {
         continue;
       }
@@ -294,28 +347,52 @@ export class Ledger {
     return new Ledger(path, now, file);
   }
 
-  async reserve(estimate: bigint): Promise<boolean> {
+  private exclusive<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.queue.then(task, task);
+    this.queue = run.catch(() => undefined);
+    return run;
+  }
+
+  private async persist(): Promise<void> {
+    if (!this.directoryReady) {
+      await mkdir(dirname(this.path), { recursive: true });
+      this.directoryReady = true;
+    }
+    await writeLedger(this.path, this.file);
+  }
+
+  // Returns null when a cap would be passed. Throws LedgerUnavailable when the
+  // reservation cannot be written; no call may be made then.
+  reserve(estimate: bigint): Promise<Reservation | null> {
+    return this.exclusive(() => this.reserveNow(estimate));
+  }
+
+  reconcile(reservation: Reservation, actual: bigint): Promise<void> {
+    return this.exclusive(() => this.reconcileNow(reservation, actual));
+  }
+
+  private async reserveNow(estimate: bigint): Promise<Reservation | null> {
     if (this.stopped) {
-      return false;
+      return null;
     }
     if (estimate < 0n) {
       this.stopped = true;
-      return false;
+      return null;
     }
     if (this.calls + 1 > RUN_CALL_CAP || this.monthCalls + 1 > MONTH_CALL_CAP) {
       this.stopped = true;
-      return false;
+      return null;
     }
     if (
       this.runTicks + estimate > RUN_COST_TICKS ||
       this.monthTicks + estimate > MONTH_COST_TICKS
     ) {
       this.stopped = true;
-      return false;
+      return null;
     }
     if (!Number.isSafeInteger(Number(estimate))) {
       this.stopped = true;
-      return false;
+      return null;
     }
 
     this.calls += 1;
@@ -330,9 +407,12 @@ export class Ledger {
     };
     this.file.calls.push(entry);
     try {
-      await writeLedger(this.path, this.file);
+      await this.persist();
     } catch {
-      this.file.calls.pop();
+      const index = this.file.calls.lastIndexOf(entry);
+      if (index >= 0) {
+        this.file.calls.splice(index, 1);
+      }
       this.calls -= 1;
       this.runTicks -= estimate;
       this.monthCalls -= 1;
@@ -340,10 +420,11 @@ export class Ledger {
       this.stopped = true;
       throw new LedgerUnavailable("unreadable");
     }
-    return true;
+    return { entry, estimate };
   }
 
-  async reconcile(estimate: bigint, actual: bigint): Promise<void> {
+  private async reconcileNow(reservation: Reservation, actual: bigint): Promise<void> {
+    const { entry, estimate } = reservation;
     const charged = actual >= 0n ? actual : estimate;
     const delta = charged - estimate;
     this.runTicks += delta;
@@ -351,12 +432,11 @@ export class Ledger {
     if (this.runTicks > RUN_COST_TICKS || this.monthTicks > MONTH_COST_TICKS) {
       this.stopped = true;
     }
-    const last = this.file.calls[this.file.calls.length - 1];
-    if (last !== undefined && Number.isSafeInteger(Number(charged))) {
-      last.cost_ticks = Number(charged);
+    if (Number.isSafeInteger(Number(charged))) {
+      entry.cost_ticks = Number(charged);
     }
     try {
-      await writeLedger(this.path, this.file);
+      await this.persist();
     } catch {
       this.stopped = true;
     }

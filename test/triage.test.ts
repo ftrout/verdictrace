@@ -11,6 +11,7 @@ import { groupAlerts, type BuiltCase } from "../src/group/cases.js";
 import { loadJsonlFile } from "../src/load/jsonl.js";
 import type { Alert } from "../src/schema/alert.js";
 import { decisionSchema } from "../src/schema/decision.js";
+import { stableStringify } from "../src/stable-json.js";
 import {
   INPUT_TICKS_PER_TOKEN,
   INPUT_USD_PER_MILLION,
@@ -23,10 +24,13 @@ import {
   REQUEST_TIMEOUT_MS,
   RESPONSES_URL,
   RUN_CALL_CAP,
+  RUN_COST_TICKS,
   RUN_COST_USD,
   TICKS_PER_USD,
   TRIAGE_MODEL_ID,
   ticksFromTokens,
+  utf8Bytes,
+  worstCaseTicks,
 } from "../src/triage/config.js";
 import {
   liveTransport,
@@ -40,7 +44,7 @@ import { parseMockText } from "../src/triage/mock.js";
 import {
   SYSTEM_PROMPT,
   buildResponsesRequest,
-  caseKeyFromRequest,
+  casePayload,
   decisionJsonSchema,
 } from "../src/triage/prompt.js";
 import { redactSecrets } from "../src/triage/redact.js";
@@ -190,7 +194,7 @@ describe("triage request", () => {
 
     const item = onlyCase([makeAlert({ host: `lab ${KEY}` })]);
     const plain = buildResponsesRequest(item, { token: () => "boundary01" });
-    expect(caseKeyFromRequest(plain)).toBe(item.view.key);
+    expect(plain.input[1]?.content).toContain(stableStringify(casePayload(item)));
     const request = buildResponsesRequest(item, { knownKey: KEY, token: () => "boundary01" });
     expect(request.model).toBe(TRIAGE_MODEL_ID);
     expect(request.reasoning).toEqual({ effort: "low" });
@@ -212,7 +216,6 @@ describe("triage request", () => {
     expect(user).not.toContain(KEY);
     expect(user).toContain("[redacted]");
     expect(JSON.stringify(request)).not.toContain(KEY);
-    expect(caseKeyFromRequest(request)).not.toContain(KEY);
   });
 
   it("picks a new boundary when the case contains the token", () => {
@@ -247,10 +250,9 @@ describe("triage policy gate", () => {
         }),
       ]);
       const calls: unknown[] = [];
-      const transport: Transport = (body) => {
+      const transport: Transport = (body, init) => {
         calls.push(body);
-        const key = caseKeyFromRequest(body);
-        if (key === exploit.view.key) {
+        if (init.caseKey === exploit.view.key) {
           return Promise.resolve(decisionBody("exploit-1", "likely_benign"));
         }
         return Promise.resolve(decisionBody("beat-1", "likely_malicious"));
@@ -409,10 +411,9 @@ describe("triage budget", () => {
       let calls = 0;
       const result = await triageCases(cases, {
         ledgerPath: path,
-        transport: (body) => {
+        transport: (_body, init) => {
           calls += 1;
-          const key = caseKeyFromRequest(body);
-          const item = cases.find((candidate) => candidate.view.key === key);
+          const item = cases.find((candidate) => candidate.view.key === init.caseKey);
           const alertId = item?.alerts[0]?.id ?? "missing";
           return Promise.resolve(decisionBody(alertId, "needs_review"));
         },
@@ -804,6 +805,90 @@ describe("triage live gate", () => {
     expect(redacted).not.toContain("xai-longervaluehere");
     expect(redacted).toContain("[redacted]");
   });
+
+  it("holds the dollar caps when a live call costs more than its estimate", async () => {
+    const { dir, path } = await tempLedger();
+    const alerts = join(dir, "alerts.jsonl");
+    const lines = Array.from({ length: 4 }, (_item, index) =>
+      JSON.stringify({
+        alert: { severity: 3, signature: "SYNTHETIC ET INFO Lab Heartbeat" },
+        host: `host-${index}.example.test`,
+        id: `id-${index}`,
+        sourcetype: "suricata",
+        timestamp: "2024-06-01T00:00:00.000Z",
+      }),
+    );
+    await writeFile(alerts, `${lines.join("\n")}\n`);
+    const spent = 9n * TICKS_PER_USD;
+    const actual = RUN_COST_TICKS - 1n;
+    await writeFile(
+      path,
+      `${JSON.stringify({
+        calls: [
+          {
+            at: new Date().toISOString(),
+            calls: 1,
+            cost_ticks: Number(spent),
+            model: TRIAGE_MODEL_ID,
+          },
+        ],
+        version: 1,
+      })}\n`,
+    );
+    const realFetch = globalThis.fetch;
+    let active = 0;
+    let peak = 0;
+    const estimates: bigint[] = [];
+    globalThis.fetch = async (_input, init) => {
+      active += 1;
+      peak = Math.max(peak, active);
+      const text = typeof init?.body === "string" ? init.body : "";
+      estimates.push(worstCaseTicks(utf8Bytes(text)));
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      active -= 1;
+      const alertId = /"id":"(id-\d+)"/.exec(text)?.[1] ?? "id-0";
+      const priced = decisionBody(alertId, "needs_review");
+      const usage = priced.usage;
+      priced.usage = {
+        ...(typeof usage === "object" && usage !== null ? usage : {}),
+        cost_in_usd_ticks: Number(actual),
+      };
+      return new Response(JSON.stringify(priced), { status: 200 });
+    };
+    try {
+      const captured = capture();
+      const code = await runCli(
+        ["triage", alerts, "--live", "--ledger", path],
+        captured.io,
+        LIVE_ENV,
+      );
+      expect(code).toBe(0);
+      expect(captured.stderr()).not.toContain(KEY);
+      expect(peak).toBe(1);
+      expect(estimates).toHaveLength(1);
+      expect(actual).toBeGreaterThan(estimates[0] ?? actual);
+      const ledger = JSON.parse(await readFile(path, "utf8")) as {
+        calls: { cost_ticks: number }[];
+      };
+      const total = ledger.calls.reduce((sum, entry) => sum + entry.cost_ticks, 0);
+      const added = ledger.calls.filter((entry) => entry.cost_ticks === Number(actual));
+      expect(added).toHaveLength(1);
+      expect(total).toBeLessThanOrEqual(Number(MONTH_COST_TICKS));
+      expect(added[0]?.cost_ticks).toBeLessThanOrEqual(Number(RUN_COST_TICKS));
+      const out = captured
+        .stdout()
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as TriageLine);
+      expect(out).toHaveLength(4);
+      expect(out.filter((line) => line.reason === "budget_exhausted")).toHaveLength(3);
+      expect(out[0]?.reason).toBeNull();
+      await expectMissing(ledgerLockPath(path));
+    } finally {
+      globalThis.fetch = realFetch;
+      await rm(dir, { force: true, recursive: true });
+    }
+  });
 });
 
 describe("triage CLI", () => {
@@ -1159,6 +1244,221 @@ describe("triage CLI", () => {
     } finally {
       globalThis.fetch = realFetch;
       await release();
+      await rm(dir, { force: true, recursive: true });
+    }
+  });
+});
+
+describe("concurrent triage and the ledger", () => {
+  function manyCases(count: number): BuiltCase[] {
+    return Array.from({ length: count }, (_item, index) =>
+      onlyCase([makeAlert({ host: `host-${index}.example.test`, id: `id-${index}` })]),
+    );
+  }
+
+  // Resolves each call on a later tick, so several calls are in flight at once.
+  function delayedTransport(state: { active: number; calls: number; peak: number }): Transport {
+    return async (_body, init) => {
+      state.calls += 1;
+      state.active += 1;
+      state.peak = Math.max(state.peak, state.active);
+      await new Promise((resolve) => setTimeout(resolve, 1 + (state.calls % 3)));
+      state.active -= 1;
+      const alertId = JSON.parse(init.caseKey) as { host: string };
+      return decisionBody(alertId.host.replace(/^host-(\d+)\..*$/, "id-$1"), "needs_review");
+    };
+  }
+
+  it("keeps input order and runs calls in parallel up to the limit", async () => {
+    const { dir, path } = await tempLedger();
+    try {
+      const cases = manyCases(12);
+      const state = { active: 0, calls: 0, peak: 0 };
+      const result = await triageCases(cases, {
+        concurrency: 4,
+        ledgerPath: path,
+        transport: delayedTransport(state),
+      });
+      expect(state.peak).toBeGreaterThan(1);
+      expect(state.peak).toBeLessThanOrEqual(4);
+      expect(result.lines.map((line) => line.case_key)).toEqual(cases.map((c) => c.view.key));
+      expect(result.lines.every((line) => line.reason === null && line.schema_valid)).toBe(true);
+      const ledger = JSON.parse(await readFile(path, "utf8")) as { calls: unknown[] };
+      expect(ledger.calls).toHaveLength(12);
+    } finally {
+      await rm(dir, { force: true, recursive: true });
+    }
+  });
+
+  it("holds the run call cap exactly when calls overlap", async () => {
+    const { dir, path } = await tempLedger();
+    try {
+      const cases = manyCases(RUN_CALL_CAP + 10);
+      const state = { active: 0, calls: 0, peak: 0 };
+      const result = await triageCases(cases, {
+        concurrency: 4,
+        ledgerPath: path,
+        transport: delayedTransport(state),
+      });
+      expect(state.calls).toBe(RUN_CALL_CAP);
+      expect(result.calls).toBe(RUN_CALL_CAP);
+      expect(result.lines).toHaveLength(cases.length);
+      const exhausted = result.lines.filter((line) => line.reason === "budget_exhausted");
+      expect(exhausted).toHaveLength(10);
+      expect(exhausted.every((line) => line.final === "needs_review")).toBe(true);
+      const ledger = JSON.parse(await readFile(path, "utf8")) as {
+        calls: { cost_ticks: number }[];
+      };
+      expect(ledger.calls).toHaveLength(RUN_CALL_CAP);
+      const charged = 20 * INPUT_TICKS_PER_TOKEN + 10 * OUTPUT_TICKS_PER_TOKEN;
+      expect(ledger.calls.every((entry) => entry.cost_ticks === charged)).toBe(true);
+    } finally {
+      await rm(dir, { force: true, recursive: true });
+    }
+  });
+
+  it("lets calls in flight finish before it rethrows a crash and releases the lock", async () => {
+    const { dir, path } = await tempLedger();
+    try {
+      let tokens = 0;
+      let inFlight = 0;
+      let finished = 0;
+      let lockHeldAtEnd = true;
+      const run = triageCases(manyCases(6), {
+        concurrency: 3,
+        ledgerPath: path,
+        // The fourth request build throws outside any call. Three calls are in flight.
+        token: () => {
+          tokens += 1;
+          if (tokens === 4) {
+            throw new TypeError("token source failed");
+          }
+          return `boundary${tokens.toString().padStart(4, "0")}`;
+        },
+        transport: async (_body, init) => {
+          inFlight += 1;
+          await new Promise((resolve) => setTimeout(resolve, 30));
+          lockHeldAtEnd &&= await access(ledgerLockPath(path)).then(
+            () => true,
+            () => false,
+          );
+          inFlight -= 1;
+          finished += 1;
+          const host = (JSON.parse(init.caseKey) as { host: string }).host;
+          return decisionBody(host.replace(/^host-(\d+)\..*$/, "id-$1"), "needs_review");
+        },
+      });
+      await expect(run).rejects.toThrow("token source failed");
+      expect(inFlight).toBe(0);
+      expect(finished).toBe(3);
+      expect(lockHeldAtEnd).toBe(true);
+      await expectMissing(ledgerLockPath(path));
+    } finally {
+      await rm(dir, { force: true, recursive: true });
+    }
+  });
+
+  it("rejects a concurrency that is not a positive integer", async () => {
+    const { dir, path } = await tempLedger();
+    try {
+      await expect(
+        triageCases(manyCases(1), {
+          concurrency: 0,
+          ledgerPath: path,
+          transport: () => Promise.resolve(decisionBody("id-0", "needs_review")),
+        }),
+      ).rejects.toThrow(RangeError);
+      await expectMissing(ledgerLockPath(path));
+    } finally {
+      await rm(dir, { force: true, recursive: true });
+    }
+  });
+
+  it("passes the case key to the transport", async () => {
+    const { dir, path } = await tempLedger();
+    try {
+      const item = onlyCase([makeAlert()]);
+      const seen: string[] = [];
+      await triageCases([item], {
+        ledgerPath: path,
+        transport: (_body, init) => {
+          seen.push(init.caseKey);
+          return Promise.resolve(decisionBody("beat-1", "needs_review"));
+        },
+      });
+      expect(seen).toEqual([item.view.key]);
+    } finally {
+      await rm(dir, { force: true, recursive: true });
+    }
+  });
+
+  it("folds earlier months into one entry each and keeps the month totals", async () => {
+    const { dir, path } = await tempLedger();
+    try {
+      const now = new Date("2026-12-16T03:00:00.000Z");
+      const entry = (at: string, cost: number, model = TRIAGE_MODEL_ID) => ({
+        at,
+        calls: 1,
+        cost_ticks: cost,
+        model,
+      });
+      await writeFile(
+        path,
+        `${JSON.stringify({
+          calls: [
+            entry("2026-10-03T00:00:00.000Z", 5),
+            entry("2026-11-02T00:00:00.000Z", 7),
+            entry("2026-10-20T00:00:00.000Z", 6),
+            entry("2026-11-09T00:00:00.000Z", 1, "older-model"),
+            entry("2026-12-01T00:00:00.000Z", 3),
+            entry("2026-11-30T23:59:59.999Z", 2),
+          ],
+          version: 1,
+        })}\n`,
+      );
+      await triageCases([onlyCase([makeAlert()])], {
+        ledgerPath: path,
+        now: () => now,
+        transport: () => Promise.resolve(decisionBody("beat-1", "needs_review")),
+      });
+      const ledger = JSON.parse(await readFile(path, "utf8")) as {
+        calls: { at: string; calls: number; cost_ticks: number; model: string }[];
+      };
+      expect(ledger.calls.slice(0, 3)).toEqual([
+        { at: "2026-10-01T00:00:00.000Z", calls: 2, cost_ticks: 11, model: TRIAGE_MODEL_ID },
+        { at: "2026-11-01T00:00:00.000Z", calls: 2, cost_ticks: 9, model: TRIAGE_MODEL_ID },
+        { at: "2026-11-01T00:00:00.000Z", calls: 1, cost_ticks: 1, model: "older-model" },
+      ]);
+      expect(ledger.calls[3]).toEqual(entry("2026-12-01T00:00:00.000Z", 3));
+      expect(ledger.calls).toHaveLength(5);
+      expect(ledger.calls[4]?.at).toBe(now.toISOString());
+      expect(await readFile(path, "utf8")).toMatch(/\n$/);
+    } finally {
+      await rm(dir, { force: true, recursive: true });
+    }
+  });
+
+  it("refuses a saved triage file with a repeated case key", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "verdictrace-dup-"));
+    try {
+      const triage = capture();
+      expect(
+        await runCli(["triage", groupPath, "--ledger", join(dir, "ledger.json")], triage.io, {}),
+      ).toBe(0);
+      const lines = triage.stdout().trimEnd().split("\n");
+      const fromPath = join(dir, "triage.jsonl");
+      await writeFile(fromPath, `${[...lines, lines[0]].join("\n")}\n`);
+      const compared = capture();
+      expect(
+        await runCli(
+          ["compare", groupPath, "--from", fromPath, "--labels", labelsPath],
+          compared.io,
+          {},
+        ),
+      ).toBe(1);
+      expect(compared.stdout()).toBe("");
+      expect(compared.stderr()).toBe(`line ${lines.length + 1}: duplicate case_key\n`);
+    } finally {
       await rm(dir, { force: true, recursive: true });
     }
   });
