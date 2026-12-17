@@ -34,10 +34,6 @@ export const MAX_OUTPUT_TOKENS = 2048;
 
 export const REQUEST_TIMEOUT_MS = 30_000;
 
-// Live cases with a call in flight at once. Every reservation is still checked
-// against the caps one at a time before its call is made.
-export const LIVE_CONCURRENCY = 4;
-
 export const RUN_COST_USD = 1;
 export const RUN_CALL_CAP = 25;
 export const MONTH_COST_USD = 10;

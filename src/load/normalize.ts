@@ -494,19 +494,6 @@ function zodMessage(error: z.ZodError): string {
   return escapeControlChars(zodIssues(error));
 }
 
-// The shape Date.prototype.toISOString gives for years 0000-9999. Other years
-// come out as +YYYYYY or -YYYYYY, which the alert schema rejects.
-const NORMALIZED_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
-
-function isValidProvenance(provenance: Provenance): boolean {
-  return (
-    typeof provenance.source_file === "string" &&
-    provenance.source_file.length > 0 &&
-    Number.isInteger(provenance.line) &&
-    provenance.line > 0
-  );
-}
-
 // The alert keeps `value` itself as `raw`, so only a caller that owns the
 // record may use this (a fresh JSON.parse result, or records it just built).
 // normalizeRawRecord copies the record first and is the public entry point.
@@ -591,15 +578,12 @@ export function normalizeOwnedRecord(value: unknown, provenance: Provenance): No
     provenance: { source_file: provenance.source_file, line: provenance.line },
   };
 
-  // Every other field was checked above. A timestamp outside years 0000-9999
-  // or bad provenance goes through the schema for its exact message.
-  // The schema's own copy is not returned: it would drop a "__proto__" key
-  // from raw, and the tamper scan would not see the text stored under it.
-  if (!NORMALIZED_TIMESTAMP.test(alert.timestamp) || !isValidProvenance(provenance)) {
-    const parsed = alertSchema.safeParse(alert);
-    if (!parsed.success) {
-      return { ok: false, message: zodMessage(parsed.error) };
-    }
+  // Return this object, not the schema copy: that copy drops a "__proto__" key
+  // from raw, and the tamper scan would miss the text stored under it.
+  // The parse still rejects anything the schema does not allow.
+  const parsed = alertSchema.safeParse(alert);
+  if (!parsed.success) {
+    return { ok: false, message: zodMessage(parsed.error) };
   }
 
   return { ok: true, alert };

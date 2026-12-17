@@ -14,7 +14,6 @@ import type { LoadBatch } from "../load/normalize.js";
 import { stableStringify } from "../stable-json.js";
 import { formatTriageSummary, liveTransport, triageCases, type TriageBatch } from "./client.js";
 import { compareTriage, formatCompareReport, loadTriageLines, recordedCalls } from "./compare.js";
-import { LIVE_CONCURRENCY } from "./config.js";
 import { MockFileError, defaultMockPath, loadMockFile, mockTransport } from "./mock.js";
 import { redactSecrets } from "./redact.js";
 
@@ -99,8 +98,10 @@ async function runTriage(
       mode.kind === "live"
         ? liveTransport(mode.apiKey)
         : mockTransport(await loadMockFile(defaultMockPath()));
+    // One call at a time for live and mock. The next reservation is not taken
+    // until this call's actual cost is stored, so the dollar caps see that cost.
     result = await triageCases(cases, {
-      concurrency: mode.kind === "live" ? LIVE_CONCURRENCY : 1,
+      concurrency: 1,
       ledgerPath: command.ledgerPath ?? defaultLedgerPath(),
       transport,
       ...(knownKey !== undefined ? { knownKey } : {}),

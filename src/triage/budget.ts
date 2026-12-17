@@ -319,8 +319,9 @@ export class Ledger {
   private monthTicks: bigint;
   private runTicks = 0n;
   private directoryReady = false;
-  // reserve and reconcile run one at a time, so concurrent calls never check
-  // the caps against stale totals or write the ledger file at the same time.
+  // reserve and reconcile run one at a time, so the ledger file is never
+  // written twice at once. A reservation still uses the estimate; the actual
+  // cost replaces it in reconcile. A run therefore makes one call at a time.
   private queue: Promise<unknown> = Promise.resolve();
 
   private constructor(path: string, now: () => Date, file: LedgerFile) {

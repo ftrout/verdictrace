@@ -1,4 +1,7 @@
+import { rm } from "node:fs/promises";
+
 import { describe, expect, it } from "vitest";
+import { ZodError } from "zod";
 
 import { proposeBaseline, proposeCase } from "../src/baseline/rules.js";
 import { runCli, type CliIo } from "../src/cli.js";
@@ -131,6 +134,26 @@ describe("normalizeRawRecord", () => {
       ok: false,
     });
   });
+
+  it("rejects a provenance line past the alert schema's safe integer limit", () => {
+    const record = {
+      alert: { severity: 3, signature: "x" },
+      sourcetype: "suricata",
+      timestamp: "2024-06-01T00:00:00Z",
+    };
+    expect(
+      normalizeRawRecord(record, { line: Number.MAX_SAFE_INTEGER, source_file: "f.jsonl" }).ok,
+    ).toBe(true);
+    expect(
+      normalizeRawRecord(record, {
+        line: Number.MAX_SAFE_INTEGER + 1,
+        source_file: "f.jsonl",
+      }),
+    ).toEqual({
+      message: "provenance.line: Too big: expected int to be <=9007199254740991",
+      ok: false,
+    });
+  });
 });
 
 describe("proposeCase", () => {
@@ -170,6 +193,12 @@ describe("grouping order", () => {
     expect(view?.start).toBe("2024-06-01T12:00:00Z");
     expect(caseViewSchema.safeParse(view).success).toBe(true);
   });
+
+  it("rejects a case view whose timestamp is not a schema datetime", () => {
+    expect(() => groupAlerts([alert({ timestamp: "2024-06-01T12:00:00.000+00:00" })])).toThrow(
+      ZodError,
+    );
+  });
 });
 
 describe("policy failure floor", () => {
@@ -194,6 +223,10 @@ describe("command line", () => {
     [["group", "f.jsonl", "-"]],
     [["group", "f.jsonl", "--window"]],
     [["group", "f.jsonl", "--window", "-5"]],
+    [["score", "f.jsonl", "--labels", "-"]],
+    [["score", "f.jsonl", "--labels", "-l"]],
+    [["compare", "f.jsonl", "--labels", "-"]],
+    [["triage", "f.jsonl", "--ledger", "-"]],
     [["group", "f.jsonl", "--window=", "--baseline"]],
     [["group", "f.jsonl", "--baseline=yes"]],
     [["group", "f.jsonl", "--window", "15", "--window=15"]],
@@ -213,5 +246,24 @@ describe("command line", () => {
     const captured = capture();
     expect(await runCli(["score", "missing.jsonl", "--labels=-l.jsonl"], captured.io, {})).toBe(1);
     expect(captured.stderr()).toMatch(/^cannot read missing\.jsonl/);
+  });
+
+  it("treats --labels=-L as the labels file -L", async () => {
+    const captured = capture();
+    expect(await runCli(["score", "missing.jsonl", "--labels=-L"], captured.io, {})).toBe(1);
+    expect(captured.stderr()).toMatch(/^cannot read missing\.jsonl/);
+  });
+
+  it("does not create a ledger file named -", async () => {
+    const captured = capture();
+    try {
+      expect(
+        await runCli(["triage", "fixtures/group-sample.jsonl", "--ledger", "-"], captured.io, {}),
+      ).toBe(2);
+      expect(captured.stderr()).toMatch(/^Usage:/);
+    } finally {
+      await rm("-", { force: true });
+      await rm("-.lock", { force: true });
+    }
   });
 });

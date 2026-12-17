@@ -343,11 +343,11 @@ export function proposeBaseline(alerts: readonly Alert[]): Proposal {
     verdict = "needs_review";
   }
 
-  return {
+  return proposalSchema.parse({
     auto_close: false,
     rule_ids: [...fired].sort(compareText),
     verdict,
-  };
+  });
 }
 
 type CachedProposal = { alerts: readonly Alert[]; count: number; proposal: Proposal };

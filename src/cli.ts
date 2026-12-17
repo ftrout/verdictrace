@@ -66,8 +66,9 @@ type CommandLine = { filePath: string; values: Partial<Record<OptionName, string
 
 // One positional file and the allowed options, each at most once. Rejected:
 // an empty argument, an unknown option, a flag with a value, a repeated option,
-// a missing or empty value, a separate value that starts with "-", "--", and a
-// positional that starts with "-". `--name=-value` is accepted. Flags map to "".
+// a missing or empty value, a separate value that is "-" or starts with "-",
+// "--", and a positional that starts with "-". Inline `--labels=-L` is the
+// labels file `-L`. Flags map to "".
 function parseCommandLine(
   args: readonly string[],
   allowed: readonly OptionName[],
@@ -81,8 +82,9 @@ function parseCommandLine(
   }
   let tokens;
   try {
-    // strict rejects unknown options, `--flag=value`, a missing value, and a
-    // separate value that starts with "-".
+    // strict rejects unknown options, a boolean `--flag=value`, a missing value,
+    // and a separate value that looks like an option (`-l`, `-5`). A separate
+    // "-" is a value there; the loop below rejects it.
     ({ tokens } = parseArgs({
       allowPositionals: true,
       args: [...args],
@@ -115,10 +117,16 @@ function parseCommandLine(
       values[name] = "";
       continue;
     }
-    if (token.value === undefined || token.value.length === 0) {
+    const value = token.value;
+    if (value === undefined || value.length === 0) {
       return undefined;
     }
-    values[name] = token.value;
+    // parseArgs accepts a separate "-" as a value. "-l" and "-5" are already
+    // ambiguous. Inline `--labels=-L` keeps the leading dash.
+    if (!token.inlineValue && value.startsWith("-")) {
+      return undefined;
+    }
+    values[name] = value;
   }
   if (filePath === undefined) {
     return undefined;

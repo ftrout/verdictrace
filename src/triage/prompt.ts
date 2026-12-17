@@ -5,7 +5,6 @@ import { toJSONSchema } from "zod";
 import type { BuiltCase } from "../group/cases.js";
 import type { Alert } from "../schema/alert.js";
 import { decisionSchema } from "../schema/decision.js";
-import { isRecord } from "../shared.js";
 import { stableStringify } from "../stable-json.js";
 import { MAX_OUTPUT_TOKENS, TRIAGE_MODEL_ID } from "./config.js";
 import { redactValue } from "./redact.js";
@@ -133,44 +132,4 @@ export function buildResponsesRequest(
       },
     },
   };
-}
-
-export function caseKeyFromRequest(body: unknown): string | undefined {
-  if (!isRecord(body) || !Array.isArray(body.input)) {
-    return undefined;
-  }
-  for (const item of body.input) {
-    if (!isRecord(item) || item.role !== "user" || typeof item.content !== "string") {
-      continue;
-    }
-    const content = item.content;
-    const begin = content.indexOf(BEGIN);
-    if (begin < 0) {
-      continue;
-    }
-    const tokenStart = begin + BEGIN.length;
-    const newline = content.indexOf("\n", tokenStart);
-    if (newline < 0) {
-      continue;
-    }
-    const token = content.slice(tokenStart, newline);
-    if (!/^[0-9a-zA-Z_-]{8,}$/.test(token)) {
-      continue;
-    }
-    const endMarker = `\n${END}${token}`;
-    const end = content.indexOf(endMarker, newline + 1);
-    if (end < 0) {
-      continue;
-    }
-    const json = content.slice(newline + 1, end);
-    try {
-      const parsed: unknown = JSON.parse(json);
-      if (isRecord(parsed) && typeof parsed.case_key === "string" && parsed.case_key.length > 0) {
-        return parsed.case_key;
-      }
-    } catch {
-      return undefined;
-    }
-  }
-  return undefined;
 }

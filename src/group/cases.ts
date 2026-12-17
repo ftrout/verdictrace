@@ -239,9 +239,7 @@ function buildCase(
     throw new Error("empty case");
   }
   const members = collapseMembers(ordered);
-  // Built from schema-valid alerts; test/group.test.ts checks every view
-  // against caseViewSchema instead of parsing each one here.
-  const view: CaseView = {
+  const view = caseViewSchema.parse({
     alert_count: ordered.length,
     dest_ip: earliest.dest_ip,
     duplicate_count: ordered.length - members.length,
@@ -254,7 +252,7 @@ function buildCase(
     user: earliest.user,
     window_minutes: windowMinutes,
     window_start: windowStart,
-  };
+  });
   return { alerts: ordered, view };
 }
 
