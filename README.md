@@ -7,9 +7,9 @@ Security alert triage and enrichment agent for the xAI API. It turns heterogeneo
 ## Planned milestones
 
 1. Schema, loader, and normalize CLI
-2. Dedupe and grouping (this release)
-3. Case and decision schema (the decision record is in this release; a model client is not)
-4. Grok triage with structured output
+2. Dedupe and grouping
+3. Case and decision schema
+4. Grok triage with structured output (this release)
 5. Read-only enrichment for NVD, KEV, and EPSS
 6. Read-only ATT&CK mapping
 7. Guardrails
