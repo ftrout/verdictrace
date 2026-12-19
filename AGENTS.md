@@ -16,7 +16,7 @@ npx vitest run test/<file>.test.ts -t "<name>"   # one test
 
 Before every push, `npm run typecheck && npm run lint && npm test && npm run build` must pass. CI runs the same steps in "typecheck, lint, test", plus gitleaks and CodeQL.
 
-CLI commands: `normalize`, `group`, `score`, `triage`, `compare`, `enrich`, `attack`, `guard` (run `node dist/bin.js <command> --help`).
+CLI commands: `normalize`, `group`, `score`, `triage`, `compare`, `enrich`, `attack`, `guard` (run `node dist/bin.js --help`).
 
 ## Code conventions
 

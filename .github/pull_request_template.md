@@ -1,10 +1,10 @@
 ## Linked spec
 
-Closes #NUMBER
-
 Spec: #NUMBER
 
-<!-- Exactly one spec issue. Bug fixes and small tweaks may write "None (bug fix)" or "None (tweak)". -->
+<!-- Exactly one spec issue. Add "Closes #NUMBER" only when this PR completes the entire spec, so
+     multi-task specs don't auto-close early. Bug fixes and small tweaks may write "None (bug fix)"
+     or "None (tweak)". -->
 
 ## Acceptance criteria
 
