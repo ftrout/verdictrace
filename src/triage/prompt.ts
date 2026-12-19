@@ -133,3 +133,10 @@ export function buildResponsesRequest(
     },
   };
 }
+
+export function buildTriagePrompt(
+  item: BuiltCase,
+  options?: { knownKey?: string; token?: () => string },
+): ResponsesRequest {
+  return buildResponsesRequest(item, options);
+}
