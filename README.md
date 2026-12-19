@@ -291,7 +291,7 @@ Redaction replaces secrets and PII with placeholders: `[REDACTED:SECRET]`, `[RED
 
 Invariant checks cover `auto_close: false`, raise-only finals, the tamper floor, evidence alert ids that belong to the case, and a redacted export that no longer contains secrets or PII. On the shipped guardrails fixture, `violations=0`.
 
-`fixtures/guardrails-sample.jsonl` has eight synthetic alerts and six cases: a heartbeat, a canary with role-prefix and `auto_close: true` text, contact fields with email, phone, SSN, and a card number, a URL with credentials, an exploit that also carries canary text, one exact heartbeat duplicate, and a zero-width instruction.
+`fixtures/guardrails-sample.jsonl` has seven synthetic alerts and six cases: a heartbeat, a canary with role-prefix and `auto_close: true` text, contact fields with email, phone, SSN, and a card number, a URL with credentials, an exploit that also carries canary text, one exact heartbeat duplicate, and a zero-width instruction.
 
 ## Review UI
 
