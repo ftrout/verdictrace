@@ -9,6 +9,7 @@ import {
   writeRejections,
   type CliIo,
 } from "./cli-shared.js";
+import { executeAttack, type AttackCommand } from "./attack/command.js";
 import { executeEnrich, type EnrichCommand } from "./enrich/command.js";
 import { DEFAULT_WINDOW_MINUTES, formatGroupSummary, type BuiltCase } from "./group/cases.js";
 import { stableStringify } from "./stable-json.js";
@@ -26,6 +27,7 @@ const USAGE = [
   "  triage <file> [--window <minutes>] [--live] [--api-key-file <path>] [--ledger <path>]",
   "  compare <file> --labels <file> [--from <triage.jsonl>] [--window <minutes>] [--live] [--api-key-file <path>] [--ledger <path>]",
   "  enrich <file> [--window <minutes>] [--live]",
+  "  attack <file> [--window <minutes>]",
   "",
   "normalize writes one JSON alert per line to stdout, then a summary count on stderr.",
   "group writes one JSON case per line to stdout. The summary (alerts in, cases out, and the reduction) goes to stderr.",
@@ -39,6 +41,8 @@ const USAGE = [
   "enrich writes one JSON line per case to stdout, with NVD, CISA KEV, and FIRST EPSS facts. The summary goes to stderr.",
   "Fixture mode is the default and does not contact the network. It reads fixtures/mocks/nvd-v0.json, kev-v0.json, and epss-v0.json.",
   "A live enrichment lookup needs both --live and VERDICTRACE_ENRICH_LIVE=1. NVD_API_KEY is optional and is sent only as the NVD apiKey header.",
+  "attack writes one JSON line per case to stdout, with read-only MITRE ATT&CK techniques from a local catalog. The summary goes to stderr.",
+  "ATT&CK mapping is offline. It does not contact attack.mitre.org or the xAI API.",
   "Do not pass --live, --ledger, or --api-key-file together with --from.",
   "A run holds an exclusive lock next to the ledger. A second run exits 1 and makes no call.",
   "Remove a stale lock file by hand after confirming no verdictrace process is running.",
@@ -58,6 +62,7 @@ type ParsedArgs =
   | { kind: "normalize"; filePath: string }
   | { kind: "group"; baseline: boolean; filePath: string; windowMinutes: number }
   | { kind: "score"; filePath: string; labelsPath: string; windowMinutes: number }
+  | (AttackCommand & { kind: "attack" })
   | (EnrichCommand & { kind: "enrich" })
   | (TriageCommand & { kind: "compare" })
   | (TriageCommand & { kind: "triage" });
@@ -174,6 +179,19 @@ function parseScore(args: readonly string[]): ParsedArgs {
   return { filePath: line.filePath, kind: "score", labelsPath, windowMinutes };
 }
 
+function parseAttack(args: readonly string[]): ParsedArgs {
+  const line = parseCommandLine(args, ["window"]);
+  const windowMinutes = parseWindowMinutes(line?.values.window);
+  if (line === undefined || windowMinutes === null) {
+    return USAGE_ERROR;
+  }
+  return {
+    filePath: line.filePath,
+    kind: "attack",
+    windowMinutes,
+  };
+}
+
 function parseEnrich(args: readonly string[]): ParsedArgs {
   const line = parseCommandLine(args, ["live", "window"]);
   const windowMinutes = parseWindowMinutes(line?.values.window);
@@ -241,6 +259,8 @@ function parseArgv(argv: readonly string[]): ParsedArgs {
       return parseTriageCommand(rest, command);
     case "enrich":
       return parseEnrich(rest);
+    case "attack":
+      return parseAttack(rest);
     default:
       return USAGE_ERROR;
   }
@@ -338,5 +358,7 @@ export async function runCli(
       return executeCompare(parsed, io, env);
     case "enrich":
       return executeEnrich(parsed, io, env);
+    case "attack":
+      return executeAttack(parsed, io);
   }
 }

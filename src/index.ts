@@ -134,3 +134,32 @@ export {
 export { lookupCves } from "./enrich/lookup.js";
 
 export { enrichCase, enrichmentSignal } from "./enrich/command.js";
+
+export {
+  ATTACK_CATALOG,
+  catalogTechniqueSchema,
+  lookupTechnique,
+  tacticSchema,
+  type AttackTactic,
+  type CatalogTechnique,
+} from "./attack/catalog.js";
+
+export {
+  ATTACK_ID_PATTERN,
+  attackIdSchema,
+  extractAttackIds,
+  extractAttackIdsFromAlerts,
+  parseAttackId,
+  type AttackId,
+} from "./attack/ids.js";
+
+export {
+  attackLineSchema,
+  mappedTechniqueSchema,
+  type AttackLine,
+  type MappedTechnique,
+} from "./attack/schema.js";
+
+export { mapAttackAlerts, mapAttackCase, type AttackMapping } from "./attack/map.js";
+
+export { attackCase, attackFloor, formatAttackSummary } from "./attack/command.js";
