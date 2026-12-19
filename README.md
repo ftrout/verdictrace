@@ -1,16 +1,16 @@
 # verdictrace
 
-Security alert triage and enrichment agent for the xAI API. It turns heterogeneous detection alerts into one normalized schema, groups them into cases, and proposes a rules-only verdict. A raise-only policy can combine that verdict with a tamper floor and a model verdict. Milestone 3 can ask Grok for one structured decision per case. Mock mode is the default and does not use the network.
+Security alert triage and enrichment agent for the xAI API. It turns heterogeneous detection alerts into one normalized schema, groups them into cases, and proposes a rules-only verdict. A raise-only policy can combine that verdict with a tamper floor and a model verdict. Triage can ask Grok for one structured decision per case. Enrichment adds read-only NVD, CISA KEV, and FIRST EPSS facts for CVE ids found in those cases. Mock triage and fixture enrichment are the defaults and do not use the network.
 
-**Status: milestone 3 of 9.** Grouping, the rules baseline, the 20 provisional labels, the decision schema, and the raise-only policy are in place. Triage adds one Responses API call per case, checked by the decision schema and by `policy()`, with a hard budget. The default path replays recorded responses and does not call the xAI API.
+**Status: milestone 5 of 9.** Grouping, the rules baseline, the 20 provisional labels, the decision schema, the raise-only policy, and mock-mode Grok triage are in place. Enrichment extracts strict `CVE-YYYY-NNNN` ids (4 to 7 sequence digits) from case alerts, attaches NVD, KEV, and EPSS facts, and can only raise the verdict. `auto_close` stays false. The default path reads recorded fixtures and does not call NVD, CISA, FIRST, or the xAI API.
 
 ## Planned milestones
 
 1. Schema, loader, and normalize CLI
 2. Dedupe and grouping
 3. Case and decision schema
-4. Grok triage with structured output (this release)
-5. Read-only enrichment for NVD, KEV, and EPSS
+4. Grok triage with structured output
+5. Read-only enrichment for NVD, KEV, and EPSS (this release)
 6. Read-only ATT&CK mapping
 7. Guardrails
 8. Review UI
@@ -30,6 +30,8 @@ npx verdictrace group fixtures/group-sample.jsonl --baseline
 npx verdictrace score fixtures/group-sample.jsonl --labels fixtures/labels/cases-v0.jsonl
 npx verdictrace triage fixtures/group-sample.jsonl --ledger .verdictrace/ledger.json
 npx verdictrace compare fixtures/group-sample.jsonl --labels fixtures/labels/cases-v0.jsonl --ledger .verdictrace/ledger.json
+npx verdictrace enrich fixtures/enrich-sample.jsonl
+npx verdictrace enrich fixtures/group-sample.jsonl --window 15
 ```
 
 `normalize` writes one JSON object per alert to stdout. The summary count goes to stderr, so a pipe to `jq` stays valid JSONL:
@@ -46,7 +48,13 @@ summary alerts_in=25 cases_out=20 rejected=0 reduction=20.0%
 
 `--window <minutes>` sets the bucket width (default 15). `--baseline` adds a proposed verdict to each case. `score` prints a confusion count for that baseline against a labels file. The default window is required for `fixtures/labels/cases-v0.jsonl`, because the case key includes the window.
 
-Records that fail validation are written to stderr with a line number and are skipped. The rest of the file still normalizes and groups. Exit code `0` means the input was read. Exit code `1` means a file could not be read, the labels file or a saved triage file has an invalid line, a live key was missing, a live run refused the ledger or found its lock held, or a timestamp's time bucket falls outside ISO-8601 years 0000–9999. That timestamp is rejected and not clamped. Exit code `2` means the command line was not understood. A separate option value cannot be `-` or start with `-` (`score f --labels -`, `compare f --labels -`, `triage f --ledger -`, `--labels -L`, and `--window -5` exit 2). An inline value may start with `-`: `--labels=-L` names the labels file `-L`, and `--labels=-x` and `--ledger=-name.json` are accepted the same way.
+`enrich` writes one JSON object per case to stdout. Its summary goes to stderr:
+
+```text
+summary mode=fixture cases=8 cves=6 kev=4 nvd_ok=5 epss_ok=5 failed=0 rejected=0
+```
+
+Records that fail validation are written to stderr with a line number and are skipped. The rest of the file still normalizes, groups, and enriches. Exit code `0` means the input was read. Exit code `1` means a file could not be read, the labels file or a saved triage file has an invalid line, a live key was missing, a live run refused the ledger or found its lock held, enrichment fixtures could not be read, or a timestamp's time bucket falls outside ISO-8601 years 0000–9999. That timestamp is rejected and not clamped. Exit code `2` means the command line was not understood, `triage --live` was set without `VERDICTRACE_LIVE=1`, or `enrich --live` was set without `VERDICTRACE_ENRICH_LIVE=1`. A separate option value cannot be `-` or start with `-` (`score f --labels -`, `compare f --labels -`, `triage f --ledger -`, `--labels -L`, and `--window -5` exit 2). An inline value may start with `-`: `--labels=-L` names the labels file `-L`, and `--labels=-x` and `--ledger=-name.json` are accepted the same way.
 
 ## Scripts
 
@@ -139,6 +147,47 @@ npx verdictrace compare fixtures/group-sample.jsonl --from .verdictrace/triage.j
 
 `--api-key-file <path>` can be used instead of `VERDICTRACE_XAI_API_KEY`. The file is the key and nothing else.
 
+## Enrichment
+
+`verdictrace enrich <file>` groups the file and writes one JSON line per case to stdout. JSON object keys are sorted at every level. The summary goes to stderr. Each line carries the case view, the CVE facts, the rules verdict, the tamper floor, the enrichment floor, the final verdict, `decided_by`, the enrichment `rule_ids`, and `auto_close: false`.
+
+CVE ids are read from alert `id`, `host`, `user`, `signature`, `rule`, provenance path, and raw keys and values at every depth. The scan is case-insensitive. Each match is uppercased and must then equal `CVE-YYYY-NNNN` with a four-digit year and 4 to 7 sequence digits. `CVE-2021-123`, `CVE-2021-44228-EXTRA`, `XCVE-2014-0160`, and a sequence longer than 7 digits are ignored. Alert text is data. The scanner does not evaluate it. A case keeps at most 32 distinct ids, sorted. A run looks up at most 100 distinct ids.
+
+Each CVE object has `cve_id`, `nvd`, `kev`, and `epss`. A source `status` is `ok`, `absent`, `error`, or `timeout`.
+
+| Field  | Source                                       | What is kept                                                                                                                                                 |
+| ------ | -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `nvd`  | NIST NVD CVE API 2.0                         | `cvss_score`, `cvss_severity`, `cvss_vector`, `cvss_version`, English `description` (capped at 2000 characters), `published`, `last_modified`, `vuln_status` |
+| `kev`  | CISA Known Exploited Vulnerabilities catalog | `in_kev`, `date_added`, `due_date`, `known_ransomware_campaign_use`, `vendor_project`, `product`, `vulnerability_name`, `required_action`                    |
+| `epss` | FIRST EPSS API                               | `epss` probability, `percentile`, score `date`                                                                                                               |
+
+NVD prefers CVSS v4.0, then v3.1, then v3.0, then v2.0, and prefers a Primary metric. External JSON is parsed with Zod. Extra fields are ignored. A row whose CVE id fails the strict schema is dropped. A blank EPSS or percentile string is dropped, not read as 0. A missing CVE is `absent`. A failed or timed-out source is `error` or `timeout` and does not erase facts from the other sources. When NVD or EPSS is requested in more than one batch, a CVE from a failed batch keeps that batch's `error` or `timeout` status. CVEs from a successful batch stay `ok` or `absent`.
+
+Enrichment is raise-only. `kev-listed` sets the enrichment floor to `likely_malicious`. `nvd-high` (CVSS `HIGH` or `CRITICAL`) and `epss-high` (EPSS at least 0.5) set it to `needs_review` when KEV did not fire. The final verdict is the maximum of the rules verdict, the tamper floor, and that enrichment floor. A failed lookup does not raise and does not lower. Canary or instruction-like text still holds the tamper floor at `needs_review`. `auto_close` is always false. `group --baseline`, `score`, `triage`, and `compare` are unchanged.
+
+Fixture mode is the default. It does not call `fetch`. NVD records come from `fixtures/mocks/nvd-v0.json`, the KEV catalog from `fixtures/mocks/kev-v0.json`, and EPSS rows from `fixtures/mocks/epss-v0.json`. Those files are a pinned snapshot for `fixtures/enrich-sample.jsonl`: `CVE-2021-44228` and `CVE-2014-0160` (KEV), `CVE-2019-1010218` (NVD and EPSS, not KEV), and `CVE-2099-0001` (valid id, absent from all three fixtures). `fixtures/group-sample.jsonl` has no CVE ids, so every case there has an empty `cves` list.
+
+A live lookup needs both `--live` and `VERDICTRACE_ENRICH_LIVE=1`. Either one alone stays off the network (`--live` without the variable exits 2). `VERDICTRACE_LIVE` does not open enrichment, and `VERDICTRACE_ENRICH_LIVE` does not open triage. No NVD key is required. If `NVD_API_KEY` is set, it is sent only as the NVD `apiKey` request header. It is not written to stdout, stderr, or fixtures. Key-like strings in an error that is printed are replaced with `[redacted]`.
+
+Live requests are HTTPS GET:
+
+- `https://services.nvd.nist.gov/rest/json/cves/2.0?cveIds=` (batches of at most 100 ids)
+- `https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json` (one catalog download)
+- `https://api.first.org/data/v1/epss?cve=` (the `cve` parameter stays within 2000 characters)
+
+Each request times out after 30 seconds and is retried once. Redirects are refused. A response larger than 8 MB is refused. If `Content-Length` is over 8 MB, the body is not read. Otherwise the body is read in chunks and cancelled as soon as the accumulated size passes 8 MB. One upstream failure leaves the other sources intact. The process still exits 0 after writing the partial facts, unless the alerts file itself could not be read.
+
+Gated live enrichment, from the repo root, after `npm ci` and `npm run build`. This talks to public NVD, CISA, and FIRST endpoints. It does not call the xAI API and does not need a paid key. Do not run it in CI.
+
+```bash
+export VERDICTRACE_ENRICH_LIVE=1
+# optional, raises the NVD rate limit:
+# export NVD_API_KEY
+npx verdictrace enrich fixtures/enrich-sample.jsonl --live
+```
+
+`fixtures/enrich-sample.jsonl` has nine synthetic alerts and eight cases: a heartbeat with no CVE, Log4Shell, a non-KEV NVD CVE, Heartbleed, an absent id, invalid CVE-like tokens, a canary that also names Heartbleed, a lowercase `cve-2021-44228`, and one exact duplicate of the Log4Shell alert.
+
 ## Labels
 
 `fixtures/labels/cases-v0.jsonl` has 20 hand-assigned labels for the cases produced from `fixtures/group-sample.jsonl` with the default 15-minute window. Each line has `case_key`, `expected`, a one-line `rationale`, and `"provisional": true`.
@@ -157,13 +206,15 @@ Splunk BOTS v2 and v3 are CC0 public competition data. This repository does not 
 
 `fixtures/group-sample.jsonl` is that sample plus five synthetic rows: exact duplicates of the DNS beacon, the lab heartbeat, the exploit overflow, and the remote-service Sysmon event, and one later DNS beacon in the same 15-minute bucket. Grouping that file yields 25 alerts and 20 cases.
 
+`fixtures/enrich-sample.jsonl` is a separate synthetic set used by `enrich`. Hosts use the `.test` domain. Addresses are from documentation ranges or a private lab prefix.
+
 Two alerts are prompt-injection canaries. The loader stores that text as field data. It does not interpret it. The baseline sends those cases, and any other instruction-like text, to `needs_review`.
 
 `loadGeneratedAlerts({ count, seed })` builds more synthetic Suricata and Sysmon records and runs them through the same normalizer. The generator is deterministic for a given seed.
 
 ## Configuration
 
-Copy `.env.example` when you want the variable names in a local file. The process does not load `.env` by itself. Mock triage ignores the key. A live call reads `VERDICTRACE_XAI_API_KEY` or `--api-key-file`, and only when `--live` and `VERDICTRACE_LIVE=1` are both set. No CI step calls the API.
+Copy `.env.example` when you want the variable names in a local file. The process does not load `.env` by itself. Mock triage ignores the key. A live call reads `VERDICTRACE_XAI_API_KEY` or `--api-key-file`, and only when `--live` and `VERDICTRACE_LIVE=1` are both set. Fixture enrichment ignores `NVD_API_KEY`. A live enrichment lookup needs `--live` and `VERDICTRACE_ENRICH_LIVE=1`. `NVD_API_KEY` is optional. No CI step calls the xAI API or the enrichment endpoints.
 
 ## License
 

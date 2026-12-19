@@ -236,6 +236,9 @@ describe("command line", () => {
     [["compare", "f.jsonl", "--labels", "l", "--from", "t", "--ledger", "x"]],
     [["triage", "f.jsonl", "-w", "15"]],
     [["triage", "f.jsonl", "--no-live"]],
+    [["enrich", "f.jsonl", "--live", "--live"]],
+    [["enrich", "f.jsonl", "--window", "-5"]],
+    [["enrich", "f.jsonl", "--ledger", "x"]],
   ])("rejects %j as a usage error", async (argv) => {
     const captured = capture();
     expect(await runCli(argv, captured.io, {})).toBe(2);
