@@ -306,9 +306,48 @@ export function redactCasePayload(payload: unknown): { findings: RedactionResult
   return redactStructured(payload, "case");
 }
 
-export function containsSensitive(text: string): boolean {
-  const counts = scanSensitive(text);
-  return sensitiveTotal(counts).pii + sensitiveTotal(counts).secrets > 0;
+function structuredSensitive(value: unknown): boolean {
+  const findings = redactStructured(value).findings;
+  return findings.pii + findings.secrets > 0;
+}
+
+function looksLikeJsonContainer(text: string): boolean {
+  const trimmed = text.trim();
+  return trimmed.startsWith("{") || trimmed.startsWith("[");
+}
+
+// Structured values are walked the same way redaction walks them, so JSON
+// numbers stay numbers. Bare strings still go through the string scanner.
+export function containsSensitive(value: unknown): boolean {
+  if (typeof value === "string") {
+    if (looksLikeJsonContainer(value)) {
+      try {
+        return structuredSensitive(JSON.parse(value) as unknown);
+      } catch {
+        // Fall through to the string scanner when the text is not JSON.
+      }
+    }
+    const counts = scanSensitive(value);
+    return sensitiveTotal(counts).pii + sensitiveTotal(counts).secrets > 0;
+  }
+  return structuredSensitive(value);
+}
+
+const PROMPT_BEGIN = "VERDICTRACE_UNTRUSTED_BEGIN_";
+const PROMPT_END = "VERDICTRACE_UNTRUSTED_END_";
+
+// The model prompt wraps a JSON case payload in delimiter lines. Parse that
+// block as structured JSON so numeric telemetry is not re-scanned as text.
+export function containsSensitivePrompt(text: string): boolean {
+  const lines = text.split("\n");
+  const begin = lines.findIndex((line) => line.startsWith(PROMPT_BEGIN));
+  const end = lines.findIndex((line) => line.startsWith(PROMPT_END));
+  if (begin < 0 || end <= begin + 1) {
+    return containsSensitive(text);
+  }
+  const wrapper = [...lines.slice(0, begin + 1), ...lines.slice(end)].join("\n");
+  const payload = lines.slice(begin + 1, end).join("\n");
+  return containsSensitive(wrapper) || containsSensitive(payload);
 }
 
 export function mergeRedaction(left: RedactionResult, right: RedactionResult): RedactionResult {

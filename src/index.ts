@@ -182,6 +182,7 @@ export {
 
 export {
   containsSensitive,
+  containsSensitivePrompt,
   redactCasePayload,
   redactString,
   redactStructured,

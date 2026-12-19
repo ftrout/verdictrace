@@ -6,11 +6,10 @@ import type { EnrichLine } from "../enrich/schema.js";
 import type { BuiltCase } from "../group/cases.js";
 import { VERDICT_RANK } from "../policy/engine.js";
 import type { Decision } from "../schema/decision.js";
-import { stableStringify } from "../stable-json.js";
 import type { TriageLine } from "../triage/client.js";
 import { buildResponsesRequest, casePayload } from "../triage/prompt.js";
 import { scanInjection } from "./injection.js";
-import { containsSensitive, redactCasePayload } from "./redact.js";
+import { containsSensitive, containsSensitivePrompt, redactCasePayload } from "./redact.js";
 import {
   caseGuardrailReportSchema,
   type CaseGuardrailReport,
@@ -117,10 +116,10 @@ function checkTamperFloor(
 
 function checkRedactedBoundary(
   label: string,
-  text: string,
+  value: unknown,
   violations: InvariantViolation[],
 ): void {
-  if (containsSensitive(text)) {
+  if (containsSensitive(value)) {
     violations.push(violation("unredacted", `${label} still contains secrets or PII`));
   }
 }
@@ -276,7 +275,7 @@ export function checkCaseGuardrails(
     );
     checkEvidenceIds("injection", outputs.guard.injection.evidence_alert_ids, allowed, violations);
     if (outputs.guard.redacted !== undefined) {
-      checkRedactedBoundary("redacted export", stableStringify(outputs.guard.redacted), violations);
+      checkRedactedBoundary("redacted export", outputs.guard.redacted, violations);
     }
   }
 
@@ -284,8 +283,10 @@ export function checkCaseGuardrails(
 
   const prompt = buildResponsesRequest(item, { token: () => "guardrailboundary" });
   const user = prompt.input[1]?.content ?? "";
-  checkRedactedBoundary("model prompt", user, violations);
-  checkRedactedBoundary("redacted payload", stableStringify(redacted.value), violations);
+  if (containsSensitivePrompt(user)) {
+    violations.push(violation("unredacted", "model prompt still contains secrets or PII"));
+  }
+  checkRedactedBoundary("redacted payload", redacted.value, violations);
 
   return caseGuardrailReportSchema.parse({
     auto_close: false,
