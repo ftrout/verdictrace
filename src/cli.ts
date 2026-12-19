@@ -14,6 +14,9 @@ import { executeEnrich, type EnrichCommand } from "./enrich/command.js";
 import { executeGuard, type GuardCommand } from "./guardrails/command.js";
 import { DEFAULT_WINDOW_MINUTES, formatGroupSummary, type BuiltCase } from "./group/cases.js";
 import { stableStringify } from "./stable-json.js";
+import { executeReview, type ReviewCommand } from "./review/command.js";
+import { defaultDecisionsPath } from "./review/decisions.js";
+import { DEFAULT_REVIEW_PORT } from "./review/server.js";
 import { executeCompare, executeTriage, type TriageCommand } from "./triage/command.js";
 
 export type { CliIo } from "./cli-shared.js";
@@ -30,6 +33,7 @@ const USAGE = [
   "  enrich <file> [--window <minutes>] [--live]",
   "  attack <file> [--window <minutes>]",
   "  guard <file> [--window <minutes>] [--redact]",
+  "  review <file> [--window <minutes>] [--port <port>] [--decisions <path>] [--triage <triage.jsonl>]",
   "",
   "normalize writes one JSON alert per line to stdout, then a summary count on stderr.",
   "group writes one JSON case per line to stdout. The summary (alerts in, cases out, and the reduction) goes to stderr.",
@@ -47,6 +51,8 @@ const USAGE = [
   "ATT&CK mapping is offline. It does not contact attack.mitre.org or the xAI API.",
   "guard writes one JSON line per case to stdout, with injection findings, a redaction summary, and invariant checks. The summary goes to stderr.",
   "guard is offline. --redact includes a redacted case view. It does not contact the network or the xAI API.",
+  "review serves a local analyst UI on 127.0.0.1. It runs the offline pipeline, redacts secrets and PII in the case view, and stores decisions on disk.",
+  "review --triage <triage.jsonl> attaches a saved triage file and does not call the model. The default port is 4173. Port 0 picks an ephemeral port.",
   "Do not pass --live, --ledger, or --api-key-file together with --from.",
   "A run holds an exclusive lock next to the ledger. A second run exits 1 and makes no call.",
   "Remove a stale lock file by hand after confirming no verdictrace process is running.",
@@ -69,13 +75,24 @@ type ParsedArgs =
   | (AttackCommand & { kind: "attack" })
   | (EnrichCommand & { kind: "enrich" })
   | (GuardCommand & { kind: "guard" })
+  | (ReviewCommand & { kind: "review" })
   | (TriageCommand & { kind: "compare" })
   | (TriageCommand & { kind: "triage" });
 
 const USAGE_ERROR = { kind: "usage" } as const;
 
 type OptionName =
-  "api-key-file" | "baseline" | "from" | "labels" | "ledger" | "live" | "redact" | "window";
+  | "api-key-file"
+  | "baseline"
+  | "decisions"
+  | "from"
+  | "labels"
+  | "ledger"
+  | "live"
+  | "port"
+  | "redact"
+  | "triage"
+  | "window";
 
 const FLAGS: ReadonlySet<OptionName> = new Set<OptionName>(["baseline", "live", "redact"]);
 
@@ -161,6 +178,20 @@ function parseWindowMinutes(text: string | undefined): number | null {
   return Number(text);
 }
 
+function parsePort(text: string | undefined): number | null {
+  if (text === undefined) {
+    return DEFAULT_REVIEW_PORT;
+  }
+  if (!/^(0|[1-9][0-9]{0,4})$/.test(text)) {
+    return null;
+  }
+  const port = Number(text);
+  if (port > 65535) {
+    return null;
+  }
+  return port;
+}
+
 function parseGroup(args: readonly string[]): ParsedArgs {
   const line = parseCommandLine(args, ["baseline", "window"]);
   const windowMinutes = parseWindowMinutes(line?.values.window);
@@ -226,6 +257,23 @@ function parseEnrich(args: readonly string[]): ParsedArgs {
   };
 }
 
+function parseReview(args: readonly string[]): ParsedArgs {
+  const line = parseCommandLine(args, ["decisions", "port", "triage", "window"]);
+  const windowMinutes = parseWindowMinutes(line?.values.window);
+  const port = parsePort(line?.values.port);
+  if (line === undefined || windowMinutes === null || port === null) {
+    return USAGE_ERROR;
+  }
+  return {
+    decisionsPath: line.values.decisions ?? defaultDecisionsPath(),
+    filePath: line.filePath,
+    kind: "review",
+    port,
+    triagePath: line.values.triage,
+    windowMinutes,
+  };
+}
+
 function parseTriageCommand(args: readonly string[], kind: "compare" | "triage"): ParsedArgs {
   const shared: OptionName[] = ["api-key-file", "ledger", "live", "window"];
   const line = parseCommandLine(args, kind === "compare" ? [...shared, "from", "labels"] : shared);
@@ -283,6 +331,8 @@ function parseArgv(argv: readonly string[]): ParsedArgs {
       return parseAttack(rest);
     case "guard":
       return parseGuard(rest);
+    case "review":
+      return parseReview(rest);
     default:
       return USAGE_ERROR;
   }
@@ -384,5 +434,7 @@ export async function runCli(
       return executeAttack(parsed, io);
     case "guard":
       return executeGuard(parsed, io);
+    case "review":
+      return executeReview(parsed, io);
   }
 }

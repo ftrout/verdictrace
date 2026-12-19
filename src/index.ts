@@ -200,3 +200,54 @@ export {
 export { executeGuard, formatGuardSummary, guardCase } from "./guardrails/command.js";
 
 export { buildTriagePrompt } from "./triage/prompt.js";
+
+export {
+  REVIEW_ACTIONS,
+  REVIEW_POLICY_SOURCES,
+  reviewActionSchema,
+  reviewBundleSchema,
+  reviewCaseSchema,
+  reviewDecisionFileSchema,
+  reviewDecisionInputSchema,
+  reviewDecisionSchema,
+  reviewPolicySourceSchema,
+  reviewSummarySchema,
+  type ReviewAction,
+  type ReviewBundle,
+  type ReviewCase,
+  type ReviewDecision,
+  type ReviewDecisionFile,
+  type ReviewDecisionInput,
+  type ReviewPolicySource,
+  type ReviewSummary,
+} from "./review/schema.js";
+
+export {
+  bundleFromCases,
+  loadReviewBundle,
+  prepareReviewCases,
+  reviewCase,
+  summarizeReview,
+  ReviewPrepareError,
+  type LoadedReview,
+} from "./review/prepare.js";
+
+export {
+  defaultDecisionsPath,
+  loadDecisions,
+  saveDecisions,
+  upsertDecision,
+  ReviewStoreError,
+} from "./review/decisions.js";
+
+export {
+  createReviewServer,
+  DEFAULT_REVIEW_PORT,
+  MAX_DECISION_BODY_BYTES,
+  REVIEW_HOST,
+  SECURITY_HEADERS,
+  type ReviewServer,
+  type ReviewServerOptions,
+} from "./review/server.js";
+
+export { executeReview, type ReviewCommand } from "./review/command.js";
