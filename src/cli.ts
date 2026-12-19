@@ -17,7 +17,13 @@ import { stableStringify } from "./stable-json.js";
 import { executeReview, type ReviewCommand } from "./review/command.js";
 import { defaultDecisionsPath } from "./review/decisions.js";
 import { DEFAULT_REVIEW_PORT } from "./review/server.js";
-import { executeCompare, executeTriage, type TriageCommand } from "./triage/command.js";
+import {
+  executeCompare,
+  executeEval,
+  executeTriage,
+  type EvalCommand,
+  type TriageCommand,
+} from "./triage/command.js";
 
 export type { CliIo } from "./cli-shared.js";
 
@@ -30,6 +36,7 @@ const USAGE = [
   "  score <file> --labels <file> [--window <minutes>]",
   "  triage <file> [--window <minutes>] [--live] [--api-key-file <path>] [--ledger <path>]",
   "  compare <file> --labels <file> [--from <triage.jsonl>] [--window <minutes>] [--live] [--api-key-file <path>] [--ledger <path>]",
+  "  eval <file> --labels <file> [--from <triage.jsonl>] [--window <minutes>]",
   "  enrich <file> [--window <minutes>] [--live]",
   "  attack <file> [--window <minutes>]",
   "  guard <file> [--window <minutes>] [--redact]",
@@ -44,6 +51,10 @@ const USAGE = [
   "compare scores the rules verdict, the raw model verdict, and the final verdict against a labels file.",
   "compare --from <triage.jsonl> scores that saved triage output and does not call the model.",
   "compare --live makes a fresh set of live calls. It runs triage again and does not read a saved file.",
+  "eval scores mock triage, or a saved triage file with --from, against a labels file and prints an offline eval card.",
+  "eval has no --live flag. It does not contact the network or the xAI API.",
+  "eval --from <triage.jsonl> scores that saved triage output and does not call the model or read the ledger.",
+  "A mock eval run uses the default ledger path of triage.",
   "enrich writes one JSON line per case to stdout, with NVD, CISA KEV, and FIRST EPSS facts. The summary goes to stderr.",
   "Fixture mode is the default and does not contact the network. It reads fixtures/mocks/nvd-v0.json, kev-v0.json, and epss-v0.json.",
   "A live enrichment lookup needs both --live and VERDICTRACE_ENRICH_LIVE=1. NVD_API_KEY is optional and is sent only as the NVD apiKey header.",
@@ -60,7 +71,7 @@ const USAGE = [
   "Only a missing ledger starts a fresh month. Deleting the ledger resets the local count.",
   "Rejected alert records are written to stderr and do not stop normalize, group, triage, or compare.",
   "A labels file or saved triage file that cannot be parsed exits 1 without a score.",
-  "Exit code 0 means the input files were read. Exit code 1 means a file could not be read, a live key was missing, a live run refused the ledger or its lock, or a timestamp's time bucket falls outside ISO-8601 years 0000-9999.",
+  "Exit code 0 means the input files were read. Exit code 1 means a file could not be read, a live key was missing, a live run refused the ledger or its lock, an eval regression gate failed, or a timestamp's time bucket falls outside ISO-8601 years 0000-9999.",
   "That timestamp is rejected and not clamped, because clamping would put the alert in a different window.",
   "Exit code 2 means the command line was not understood, --live was set without VERDICTRACE_LIVE=1, or enrich --live was set without VERDICTRACE_ENRICH_LIVE=1.",
   "",
@@ -76,6 +87,7 @@ type ParsedArgs =
   | (EnrichCommand & { kind: "enrich" })
   | (GuardCommand & { kind: "guard" })
   | (ReviewCommand & { kind: "review" })
+  | (EvalCommand & { kind: "eval" })
   | (TriageCommand & { kind: "compare" })
   | (TriageCommand & { kind: "triage" });
 
@@ -274,6 +286,22 @@ function parseReview(args: readonly string[]): ParsedArgs {
   };
 }
 
+function parseEval(args: readonly string[]): ParsedArgs {
+  const line = parseCommandLine(args, ["from", "labels", "window"]);
+  const windowMinutes = parseWindowMinutes(line?.values.window);
+  const labelsPath = line?.values.labels;
+  if (line === undefined || windowMinutes === null || labelsPath === undefined) {
+    return USAGE_ERROR;
+  }
+  return {
+    filePath: line.filePath,
+    fromPath: line.values.from,
+    kind: "eval",
+    labelsPath,
+    windowMinutes,
+  };
+}
+
 function parseTriageCommand(args: readonly string[], kind: "compare" | "triage"): ParsedArgs {
   const shared: OptionName[] = ["api-key-file", "ledger", "live", "window"];
   const line = parseCommandLine(args, kind === "compare" ? [...shared, "from", "labels"] : shared);
@@ -325,6 +353,8 @@ function parseArgv(argv: readonly string[]): ParsedArgs {
     case "triage":
     case "compare":
       return parseTriageCommand(rest, command);
+    case "eval":
+      return parseEval(rest);
     case "enrich":
       return parseEnrich(rest);
     case "attack":
@@ -428,6 +458,8 @@ export async function runCli(
       return executeTriage(parsed, io, env);
     case "compare":
       return executeCompare(parsed, io, env);
+    case "eval":
+      return executeEval(parsed, io);
     case "enrich":
       return executeEnrich(parsed, io, env);
     case "attack":
