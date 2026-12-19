@@ -9,6 +9,7 @@ import {
   writeRejections,
   type CliIo,
 } from "./cli-shared.js";
+import { executeEnrich, type EnrichCommand } from "./enrich/command.js";
 import { DEFAULT_WINDOW_MINUTES, formatGroupSummary, type BuiltCase } from "./group/cases.js";
 import { stableStringify } from "./stable-json.js";
 import { executeCompare, executeTriage, type TriageCommand } from "./triage/command.js";
@@ -24,6 +25,7 @@ const USAGE = [
   "  score <file> --labels <file> [--window <minutes>]",
   "  triage <file> [--window <minutes>] [--live] [--api-key-file <path>] [--ledger <path>]",
   "  compare <file> --labels <file> [--from <triage.jsonl>] [--window <minutes>] [--live] [--api-key-file <path>] [--ledger <path>]",
+  "  enrich <file> [--window <minutes>] [--live]",
   "",
   "normalize writes one JSON alert per line to stdout, then a summary count on stderr.",
   "group writes one JSON case per line to stdout. The summary (alerts in, cases out, and the reduction) goes to stderr.",
@@ -34,6 +36,9 @@ const USAGE = [
   "compare scores the rules verdict, the raw model verdict, and the final verdict against a labels file.",
   "compare --from <triage.jsonl> scores that saved triage output and does not call the model.",
   "compare --live makes a fresh set of live calls. It runs triage again and does not read a saved file.",
+  "enrich writes one JSON line per case to stdout, with NVD, CISA KEV, and FIRST EPSS facts. The summary goes to stderr.",
+  "Fixture mode is the default and does not contact the network. It reads fixtures/mocks/nvd-v0.json, kev-v0.json, and epss-v0.json.",
+  "A live enrichment lookup needs both --live and VERDICTRACE_ENRICH_LIVE=1. NVD_API_KEY is optional and is sent only as the NVD apiKey header.",
   "Do not pass --live, --ledger, or --api-key-file together with --from.",
   "A run holds an exclusive lock next to the ledger. A second run exits 1 and makes no call.",
   "Remove a stale lock file by hand after confirming no verdictrace process is running.",
@@ -43,7 +48,7 @@ const USAGE = [
   "A labels file or saved triage file that cannot be parsed exits 1 without a score.",
   "Exit code 0 means the input files were read. Exit code 1 means a file could not be read, a live key was missing, a live run refused the ledger or its lock, or a timestamp's time bucket falls outside ISO-8601 years 0000-9999.",
   "That timestamp is rejected and not clamped, because clamping would put the alert in a different window.",
-  "Exit code 2 means the command line was not understood, or --live was set without VERDICTRACE_LIVE=1.",
+  "Exit code 2 means the command line was not understood, --live was set without VERDICTRACE_LIVE=1, or enrich --live was set without VERDICTRACE_ENRICH_LIVE=1.",
   "",
 ].join("\n");
 
@@ -53,6 +58,7 @@ type ParsedArgs =
   | { kind: "normalize"; filePath: string }
   | { kind: "group"; baseline: boolean; filePath: string; windowMinutes: number }
   | { kind: "score"; filePath: string; labelsPath: string; windowMinutes: number }
+  | (EnrichCommand & { kind: "enrich" })
   | (TriageCommand & { kind: "compare" })
   | (TriageCommand & { kind: "triage" });
 
@@ -168,6 +174,20 @@ function parseScore(args: readonly string[]): ParsedArgs {
   return { filePath: line.filePath, kind: "score", labelsPath, windowMinutes };
 }
 
+function parseEnrich(args: readonly string[]): ParsedArgs {
+  const line = parseCommandLine(args, ["live", "window"]);
+  const windowMinutes = parseWindowMinutes(line?.values.window);
+  if (line === undefined || windowMinutes === null) {
+    return USAGE_ERROR;
+  }
+  return {
+    filePath: line.filePath,
+    kind: "enrich",
+    live: line.values.live !== undefined,
+    windowMinutes,
+  };
+}
+
 function parseTriageCommand(args: readonly string[], kind: "compare" | "triage"): ParsedArgs {
   const shared: OptionName[] = ["api-key-file", "ledger", "live", "window"];
   const line = parseCommandLine(args, kind === "compare" ? [...shared, "from", "labels"] : shared);
@@ -219,6 +239,8 @@ function parseArgv(argv: readonly string[]): ParsedArgs {
     case "triage":
     case "compare":
       return parseTriageCommand(rest, command);
+    case "enrich":
+      return parseEnrich(rest);
     default:
       return USAGE_ERROR;
   }
@@ -314,5 +336,7 @@ export async function runCli(
       return executeTriage(parsed, io, env);
     case "compare":
       return executeCompare(parsed, io, env);
+    case "enrich":
+      return executeEnrich(parsed, io, env);
   }
 }

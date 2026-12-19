@@ -256,6 +256,7 @@ describe("normalize CLI", () => {
     expect(captured.stdout()).toContain("Usage: verdictrace <command> [options]");
     expect(captured.stdout()).toContain("group <file> [--window <minutes>] [--baseline]");
     expect(captured.stdout()).toContain("score <file> --labels <file> [--window <minutes>]");
+    expect(captured.stdout()).toContain("enrich <file> [--window <minutes>] [--live]");
     expect(captured.stderr()).toBe("");
   });
 });

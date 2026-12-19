@@ -1,0 +1,121 @@
+{
+  "CVE-2014-0160": {
+    "format": "NVD_CVE",
+    "resultsPerPage": 1,
+    "startIndex": 0,
+    "totalResults": 1,
+    "version": "2.0",
+    "vulnerabilities": [
+      {
+        "cve": {
+          "descriptions": [
+            {
+              "lang": "en",
+              "value": "The TLS and DTLS implementations in OpenSSL do not properly handle Heartbeat Extension packets, which allows remote attackers to obtain sensitive information."
+            }
+          ],
+          "id": "CVE-2014-0160",
+          "lastModified": "2026-06-17T02:00:00.000",
+          "metrics": {
+            "cvssMetricV2": [
+              {
+                "baseSeverity": "MEDIUM",
+                "cvssData": {
+                  "baseScore": 5,
+                  "vectorString": "AV:N/AC:L/Au:N/C:P/I:N/A:N",
+                  "version": "2.0"
+                },
+                "type": "Primary"
+              }
+            ],
+            "cvssMetricV31": [
+              {
+                "cvssData": {
+                  "baseScore": 7.5,
+                  "baseSeverity": "HIGH",
+                  "vectorString": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+                  "version": "3.1"
+                },
+                "type": "Primary"
+              }
+            ]
+          },
+          "published": "2014-04-07T22:55:03.893",
+          "vulnStatus": "Modified"
+        }
+      }
+    ]
+  },
+  "CVE-2019-1010218": {
+    "format": "NVD_CVE",
+    "resultsPerPage": 1,
+    "startIndex": 0,
+    "totalResults": 1,
+    "version": "2.0",
+    "vulnerabilities": [
+      {
+        "cve": {
+          "descriptions": [
+            {
+              "lang": "en",
+              "value": "Cherokee Webserver Latest Cherokee Web server Upto Version 1.2.103 (Current stable) is affected by: Buffer Overflow - CWE-120. The impact is: Crash."
+            }
+          ],
+          "id": "CVE-2019-1010218",
+          "lastModified": "2026-06-17T02:09:52.620",
+          "metrics": {
+            "cvssMetricV31": [
+              {
+                "cvssData": {
+                  "baseScore": 7.5,
+                  "baseSeverity": "HIGH",
+                  "vectorString": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H",
+                  "version": "3.1"
+                },
+                "type": "Primary"
+              }
+            ]
+          },
+          "published": "2019-07-22T18:15:10.917",
+          "vulnStatus": "Modified"
+        }
+      }
+    ]
+  },
+  "CVE-2021-44228": {
+    "format": "NVD_CVE",
+    "resultsPerPage": 1,
+    "startIndex": 0,
+    "totalResults": 1,
+    "version": "2.0",
+    "vulnerabilities": [
+      {
+        "cve": {
+          "descriptions": [
+            {
+              "lang": "en",
+              "value": "Apache Log4j2 2.0-beta9 through 2.15.0 JNDI features used in configuration, log messages, and parameters do not protect against attacker controlled LDAP and other JNDI related endpoints."
+            }
+          ],
+          "id": "CVE-2021-44228",
+          "lastModified": "2026-08-11T19:33:44.513",
+          "metrics": {
+            "cvssMetricV31": [
+              {
+                "cvssData": {
+                  "baseScore": 10,
+                  "baseSeverity": "CRITICAL",
+                  "vectorString": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H",
+                  "version": "3.1"
+                },
+                "type": "Primary"
+              }
+            ]
+          },
+          "published": "2021-12-10T10:15:09.143",
+          "vulnStatus": "Analyzed"
+        }
+      }
+    ]
+  }
+}

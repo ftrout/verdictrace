@@ -112,3 +112,25 @@ export {
 } from "./triage/client.js";
 
 export { compareTriage, type CompareReport } from "./triage/compare.js";
+
+export {
+  CVE_ID_PATTERN,
+  cveIdSchema,
+  extractCveIds,
+  extractCvesFromAlerts,
+  parseCveId,
+  type CveId,
+} from "./enrich/cve.js";
+
+export {
+  enrichLineSchema,
+  type CveEnrichment,
+  type EnrichLine,
+  type EpssFact,
+  type KevFact,
+  type NvdFact,
+} from "./enrich/schema.js";
+
+export { lookupCves } from "./enrich/lookup.js";
+
+export { enrichCase, enrichmentSignal } from "./enrich/command.js";
