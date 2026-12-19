@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 
+import { loadLabels, type Label } from "../baseline/score.js";
 import {
   groupBatch,
   readAlerts,
@@ -10,10 +11,11 @@ import {
   type CliIo,
 } from "../cli-shared.js";
 import type { BuiltCase } from "../group/cases.js";
-import type { LoadBatch } from "../load/normalize.js";
+import { escapeControlChars, type LoadBatch } from "../load/normalize.js";
 import { stableStringify } from "../stable-json.js";
 import { formatTriageSummary, liveTransport, triageCases, type TriageBatch } from "./client.js";
 import { compareTriage, formatCompareReport, loadTriageLines, recordedCalls } from "./compare.js";
+import { evalTriage, failedGates, formatEvalCard } from "./eval.js";
 import { MockFileError, defaultMockPath, loadMockFile, mockTransport } from "./mock.js";
 import { redactSecrets } from "./redact.js";
 
@@ -24,6 +26,13 @@ export type TriageCommand = {
   labelsPath: string | undefined;
   ledgerPath: string | undefined;
   live: boolean;
+  windowMinutes: number;
+};
+
+export type EvalCommand = {
+  filePath: string;
+  fromPath: string | undefined;
+  labelsPath: string;
   windowMinutes: number;
 };
 
@@ -226,4 +235,120 @@ export async function executeCompare(
   writeTriageSummary(io, result, inputs.batch);
   writeRejections(io, inputs.batch);
   return 0;
+}
+
+function writeEvalError(io: CliIo, message: string): number {
+  io.stderr(`${escapeControlChars(message)}\n`);
+  return 1;
+}
+
+function writeEvalCard(io: CliIo, report: ReturnType<typeof evalTriage>): void {
+  for (const line of formatEvalCard(report)) {
+    io.stdout(`${line}\n`);
+  }
+}
+
+function writeFailedGates(io: CliIo, report: ReturnType<typeof evalTriage>): number {
+  const failed = failedGates(report);
+  if (failed.length === 0) {
+    return 0;
+  }
+  for (const gate of failed) {
+    io.stderr(`gate failed: ${gate}\n`);
+  }
+  return 1;
+}
+
+async function readEvalInputs(
+  io: CliIo,
+  filePath: string,
+  labelsPath: string,
+  windowMinutes: number,
+): Promise<{ batch: LoadBatch; cases: BuiltCase[]; labels: Label[] } | number> {
+  const batch = await readAlerts(io, filePath);
+  if (typeof batch === "number") {
+    return batch;
+  }
+  const labelsText = await readText(io, labelsPath);
+  if (typeof labelsText === "number") {
+    return labelsText;
+  }
+  const loaded = loadLabels(labelsText);
+  if (!loaded.ok) {
+    return writeEvalError(io, loaded.messages[0] ?? "invalid labels");
+  }
+  const cases = groupBatch(io, batch, windowMinutes);
+  if (typeof cases === "number") {
+    return cases;
+  }
+  return { batch, cases, labels: loaded.labels };
+}
+
+async function executeEvalFrom(command: EvalCommand, io: CliIo): Promise<number> {
+  const inputs = await readEvalInputs(
+    io,
+    command.filePath,
+    command.labelsPath,
+    command.windowMinutes,
+  );
+  if (typeof inputs === "number") {
+    return inputs;
+  }
+  const fromPath = command.fromPath;
+  if (fromPath === undefined) {
+    return 2;
+  }
+  const triageText = await readText(io, fromPath);
+  if (typeof triageText === "number") {
+    return triageText;
+  }
+  const saved = loadTriageLines(triageText);
+  if (!saved.ok) {
+    return writeEvalError(io, saved.messages[0] ?? "invalid triage record");
+  }
+  const calls = recordedCalls(saved.lines);
+  if (calls === undefined) {
+    return writeEvalError(
+      io,
+      "saved triage file call count is inconsistent. No model call was made.",
+    );
+  }
+  const report = evalTriage(saved.lines, inputs.cases, inputs.labels);
+  writeEvalCard(io, report);
+  io.stderr("scored saved triage; no model call was made\n");
+  writeRejections(io, inputs.batch);
+  return writeFailedGates(io, report);
+}
+
+export async function executeEval(command: EvalCommand, io: CliIo): Promise<number> {
+  if (command.fromPath !== undefined) {
+    return executeEvalFrom(command, io);
+  }
+  const inputs = await readEvalInputs(
+    io,
+    command.filePath,
+    command.labelsPath,
+    command.windowMinutes,
+  );
+  if (typeof inputs === "number") {
+    return inputs;
+  }
+  const triageCommand: TriageCommand = {
+    apiKeyFile: undefined,
+    filePath: command.filePath,
+    fromPath: undefined,
+    labelsPath: command.labelsPath,
+    ledgerPath: undefined,
+    live: false,
+    windowMinutes: command.windowMinutes,
+  };
+  const result = await runTriage(triageCommand, { kind: "mock" }, inputs.cases, io);
+  if (typeof result === "number") {
+    return result;
+  }
+  const report = evalTriage(result.lines, inputs.cases, inputs.labels);
+  writeEvalCard(io, report);
+  writeTriageSummary(io, result, inputs.batch);
+  writeRejections(io, inputs.batch);
+  return writeFailedGates(io, report);
 }
