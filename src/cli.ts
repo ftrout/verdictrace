@@ -11,6 +11,7 @@ import {
 } from "./cli-shared.js";
 import { executeAttack, type AttackCommand } from "./attack/command.js";
 import { executeEnrich, type EnrichCommand } from "./enrich/command.js";
+import { executeGuard, type GuardCommand } from "./guardrails/command.js";
 import { DEFAULT_WINDOW_MINUTES, formatGroupSummary, type BuiltCase } from "./group/cases.js";
 import { stableStringify } from "./stable-json.js";
 import { executeCompare, executeTriage, type TriageCommand } from "./triage/command.js";
@@ -28,6 +29,7 @@ const USAGE = [
   "  compare <file> --labels <file> [--from <triage.jsonl>] [--window <minutes>] [--live] [--api-key-file <path>] [--ledger <path>]",
   "  enrich <file> [--window <minutes>] [--live]",
   "  attack <file> [--window <minutes>]",
+  "  guard <file> [--window <minutes>] [--redact]",
   "",
   "normalize writes one JSON alert per line to stdout, then a summary count on stderr.",
   "group writes one JSON case per line to stdout. The summary (alerts in, cases out, and the reduction) goes to stderr.",
@@ -43,6 +45,8 @@ const USAGE = [
   "A live enrichment lookup needs both --live and VERDICTRACE_ENRICH_LIVE=1. NVD_API_KEY is optional and is sent only as the NVD apiKey header.",
   "attack writes one JSON line per case to stdout, with read-only MITRE ATT&CK techniques from a local catalog. The summary goes to stderr.",
   "ATT&CK mapping is offline. It does not contact attack.mitre.org or the xAI API.",
+  "guard writes one JSON line per case to stdout, with injection findings, a redaction summary, and invariant checks. The summary goes to stderr.",
+  "guard is offline. --redact includes a redacted case view. It does not contact the network or the xAI API.",
   "Do not pass --live, --ledger, or --api-key-file together with --from.",
   "A run holds an exclusive lock next to the ledger. A second run exits 1 and makes no call.",
   "Remove a stale lock file by hand after confirming no verdictrace process is running.",
@@ -64,14 +68,16 @@ type ParsedArgs =
   | { kind: "score"; filePath: string; labelsPath: string; windowMinutes: number }
   | (AttackCommand & { kind: "attack" })
   | (EnrichCommand & { kind: "enrich" })
+  | (GuardCommand & { kind: "guard" })
   | (TriageCommand & { kind: "compare" })
   | (TriageCommand & { kind: "triage" });
 
 const USAGE_ERROR = { kind: "usage" } as const;
 
-type OptionName = "api-key-file" | "baseline" | "from" | "labels" | "ledger" | "live" | "window";
+type OptionName =
+  "api-key-file" | "baseline" | "from" | "labels" | "ledger" | "live" | "redact" | "window";
 
-const FLAGS: ReadonlySet<OptionName> = new Set<OptionName>(["baseline", "live"]);
+const FLAGS: ReadonlySet<OptionName> = new Set<OptionName>(["baseline", "live", "redact"]);
 
 type CommandLine = { filePath: string; values: Partial<Record<OptionName, string>> };
 
@@ -192,6 +198,20 @@ function parseAttack(args: readonly string[]): ParsedArgs {
   };
 }
 
+function parseGuard(args: readonly string[]): ParsedArgs {
+  const line = parseCommandLine(args, ["redact", "window"]);
+  const windowMinutes = parseWindowMinutes(line?.values.window);
+  if (line === undefined || windowMinutes === null) {
+    return USAGE_ERROR;
+  }
+  return {
+    filePath: line.filePath,
+    kind: "guard",
+    redact: line.values.redact !== undefined,
+    windowMinutes,
+  };
+}
+
 function parseEnrich(args: readonly string[]): ParsedArgs {
   const line = parseCommandLine(args, ["live", "window"]);
   const windowMinutes = parseWindowMinutes(line?.values.window);
@@ -261,6 +281,8 @@ function parseArgv(argv: readonly string[]): ParsedArgs {
       return parseEnrich(rest);
     case "attack":
       return parseAttack(rest);
+    case "guard":
+      return parseGuard(rest);
     default:
       return USAGE_ERROR;
   }
@@ -360,5 +382,7 @@ export async function runCli(
       return executeEnrich(parsed, io, env);
     case "attack":
       return executeAttack(parsed, io);
+    case "guard":
+      return executeGuard(parsed, io);
   }
 }

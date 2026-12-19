@@ -163,3 +163,39 @@ export {
 export { mapAttackAlerts, mapAttackCase, type AttackMapping } from "./attack/map.js";
 
 export { attackCase, attackFloor, formatAttackSummary } from "./attack/command.js";
+
+export {
+  INJECTION_CATEGORIES,
+  INJECTION_RULE_IDS,
+  REDACTION_CATEGORIES,
+  REDACTION_PLACEHOLDERS,
+  caseGuardrailReportSchema,
+  guardLineSchema,
+  injectionFindingSchema,
+  redactionResultSchema,
+  type CaseGuardrailReport,
+  type GuardLine,
+  type InjectionFinding,
+  type InvariantViolation,
+  type RedactionResult,
+} from "./guardrails/schema.js";
+
+export {
+  containsSensitive,
+  redactCasePayload,
+  redactString,
+  redactStructured,
+  scanSensitive,
+} from "./guardrails/redact.js";
+
+export { scanInjection } from "./guardrails/injection.js";
+
+export {
+  checkCaseGuardrails,
+  verifyVerdictInvariants,
+  type PipelineOutputs,
+} from "./guardrails/enforce.js";
+
+export { executeGuard, formatGuardSummary, guardCase } from "./guardrails/command.js";
+
+export { buildTriagePrompt } from "./triage/prompt.js";
