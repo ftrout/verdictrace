@@ -30,8 +30,9 @@ const KEY_VALUE =
 const EMAIL = /\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi;
 const SSN = /\b\d{3}-\d{2}-\d{4}\b/g;
 const CARD_CANDIDATE = /\b(?:\d[ -]*?){13,19}\b/g;
+// Require phone formatting so bare 10-digit epochs and counters stay intact.
 const PHONE =
-  /(?<![A-Za-z0-9])(?:\+?1[-.\s]?)?(?:\(?\d{3}\)?[-.\s]?)\d{3}[-.\s]?\d{4}(?![A-Za-z0-9])/g;
+  /(?<![A-Za-z0-9])(?:\+1[-.\s]+)?(?:\(\d{3}\)[-.\s]?|\d{3}[-.\s])\d{3}[-.\s]\d{4}(?![A-Za-z0-9])/g;
 
 type Hit = { category: RedactionCategory; end: number; start: number };
 
@@ -228,16 +229,9 @@ function redactNode(value: unknown, path: string, depth: number, state: WalkStat
     return redacted.value;
   }
 
-  if (typeof value === "number" && Number.isFinite(value)) {
-    const asText = String(value);
-    const redacted = redactString(asText);
-    const total = sensitiveTotal(redacted.counts);
-    if (total.pii + total.secrets > 0) {
-      for (const category of REDACTION_CATEGORIES) {
-        addFinding(state, path, category, redacted.counts[category]);
-      }
-      return redacted.value;
-    }
+  // JSON numbers stay numbers. Phone and card scans run on strings only so
+  // timestamps, flow ids, ports, and counters keep their telemetry values.
+  if (typeof value === "number") {
     return value;
   }
 

@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-import { verdictSchema, type Verdict } from "../baseline/rules.js";
+import { proposeCase, verdictSchema, type Verdict } from "../baseline/rules.js";
 import type { AttackLine } from "../attack/schema.js";
 import type { EnrichLine } from "../enrich/schema.js";
 import type { BuiltCase } from "../group/cases.js";
@@ -186,11 +186,16 @@ export function checkCaseGuardrails(
 ): CaseGuardrailReport {
   const violations: InvariantViolation[] = [];
   const allowed = caseAlertIds(item);
+  const proposal = proposeCase(item);
   const injection = scanInjection(item.alerts);
   const payload = casePayload(item);
   const redacted = redactCasePayload(payload);
+  const baselineTamper = proposal.rule_ids.some(
+    (ruleId) =>
+      ruleId === "canary-text" || ruleId === "instruction-like-text" || ruleId === "tag-characters",
+  );
 
-  checkAutoClose("proposal", { auto_close: false }, violations);
+  checkAutoClose("proposal", proposal, violations);
 
   if (outputs.enrich !== undefined) {
     checkAutoClose("enrich", outputs.enrich, violations);
@@ -200,10 +205,12 @@ export function checkCaseGuardrails(
       [outputs.enrich.rules, outputs.enrich.tamper, outputs.enrich.enrichment],
       violations,
     );
+    // Enrich reports the baseline tamper floor only. Guardrail-only injection
+    // is enforced on the guard line, not retroactively on enrich.
     checkTamperFloor(
       "enrich",
       outputs.enrich.final,
-      outputs.enrich.tamper !== "likely_benign" || injection.detected,
+      outputs.enrich.tamper !== "likely_benign" || baselineTamper,
       violations,
     );
   }
@@ -219,7 +226,7 @@ export function checkCaseGuardrails(
     checkTamperFloor(
       "attack",
       outputs.attack.final,
-      outputs.attack.tamper !== "likely_benign" || injection.detected,
+      outputs.attack.tamper !== "likely_benign" || baselineTamper,
       violations,
     );
     for (const technique of outputs.attack.techniques) {
@@ -261,7 +268,12 @@ export function checkCaseGuardrails(
       [outputs.guard.rules, outputs.guard.tamper, outputs.guard.guard_floor],
       violations,
     );
-    checkTamperFloor("guard", outputs.guard.final, injection.detected, violations);
+    checkTamperFloor(
+      "guard",
+      outputs.guard.final,
+      injection.detected || baselineTamper || outputs.guard.tamper !== "likely_benign",
+      violations,
+    );
     checkEvidenceIds("injection", outputs.guard.injection.evidence_alert_ids, allowed, violations);
     if (outputs.guard.redacted !== undefined) {
       checkRedactedBoundary("redacted export", stableStringify(outputs.guard.redacted), violations);
