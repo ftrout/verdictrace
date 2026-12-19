@@ -2,6 +2,8 @@
 
 Security alert triage and enrichment agent for the xAI API. It turns heterogeneous detection alerts into one normalized schema, groups them into cases, and proposes a rules-only verdict. A raise-only policy can combine that verdict with a tamper floor and a model verdict. Triage can ask Grok for one structured decision per case. Enrichment adds read-only NVD, CISA KEV, and FIRST EPSS facts for CVE ids found in those cases. ATT&CK mapping attaches techniques from a local catalog. Guardrails scan for injection, redact secrets and PII, and check raise-only and `auto_close` invariants. The Review UI serves those cases on loopback. Offline evals score mock triage, or a saved triage file, against the provisional labels. Mock triage, fixture enrichment, ATT&CK mapping, guardrails, review, and evals are the defaults and do not use the network.
 
+![Verdictrace Review UI on loopback showing 20 recorded fixture cases, verdict columns, and the selected lab DNS beacon case](docs/assets/review-ui.png)
+
 **Status: milestone 9 of 9 (milestones 1–9 complete).** Grouping, the rules baseline, the 20 provisional labels, the decision schema, the raise-only policy, mock-mode Grok triage, enrichment, ATT&CK mapping, guardrails, the Review UI, and offline evals are in place. Enrichment extracts strict `CVE-YYYY-NNNN` ids (4 to 7 sequence digits) from case alerts, attaches NVD, KEV, and EPSS facts, and can only raise the verdict. `auto_close` stays false. The default path reads recorded fixtures and does not call NVD, CISA, FIRST, ATT&CK, or the xAI API.
 
 ## Milestones
