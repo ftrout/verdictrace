@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { constants } from "node:fs";
 import { mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -93,13 +94,11 @@ export async function saveDecisions(
     version: 1 as const,
   };
   await mkdir(dirname(path), { recursive: true });
-  const temporary = `${path}.${process.pid}.tmp`;
+  const temporary = `${path}.${randomBytes(12).toString("hex")}.tmp`;
+  let created = false;
   try {
-    const handle = await open(
-      temporary,
-      constants.O_CREAT | constants.O_TRUNC | constants.O_WRONLY,
-      0o600,
-    );
+    const handle = await open(temporary, "wx", 0o600);
+    created = true;
     try {
       await handle.writeFile(`${stableStringify(file)}\n`, { encoding: "utf8" });
       await handle.sync();
@@ -108,7 +107,9 @@ export async function saveDecisions(
     }
     await rename(temporary, path);
   } catch (error) {
-    await rm(temporary, { force: true });
+    if (created) {
+      await rm(temporary, { force: true });
+    }
     throw error;
   }
   await syncDirectory(dirname(path));

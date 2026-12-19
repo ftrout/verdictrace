@@ -1,4 +1,5 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { createServer as createNetServer, type Socket } from "node:net";
 
 import { verdictSchema, type Verdict } from "../baseline/rules.js";
 import { stableStringify } from "../stable-json.js";
@@ -64,11 +65,16 @@ function send(
   res.end(body);
 }
 
-function sendJson(res: ServerResponse, status: number, value: unknown): void {
+function sendJson(
+  res: ServerResponse,
+  status: number,
+  value: unknown,
+  extra: Record<string, string> = {},
+): void {
   send(
     res,
     status,
-    { "Content-Type": "application/json; charset=utf-8" },
+    { "Content-Type": "application/json; charset=utf-8", ...extra },
     `${stableStringify(value)}\n`,
   );
 }
@@ -125,11 +131,65 @@ function originAllowed(origin: string, port: number): boolean {
   return origin === `http://127.0.0.1:${port}` || origin === `http://localhost:${port}`;
 }
 
+function readHostHeader(head: string): string | undefined {
+  const lines = head.split("\r\n").slice(1);
+  let found: string | undefined;
+  for (const line of lines) {
+    const separator = line.indexOf(":");
+    if (separator <= 0) {
+      continue;
+    }
+    if (line.slice(0, separator).trim().toLowerCase() !== "host") {
+      continue;
+    }
+    if (found !== undefined) {
+      return "";
+    }
+    found = line.slice(separator + 1).trim();
+  }
+  return found;
+}
+
+function writeHostRejected(socket: Socket): void {
+  const body = '{"error":"host not allowed"}\n';
+  const headers = [
+    "HTTP/1.1 403 Forbidden",
+    ...Object.entries(SECURITY_HEADERS).map(([name, value]) => `${name}: ${value}`),
+    "Content-Type: application/json; charset=utf-8",
+    `Content-Length: ${Buffer.byteLength(body)}`,
+    "Connection: close",
+    "",
+    body,
+  ];
+  socket.end(headers.join("\r\n"));
+}
+
+function hostAllowed(hostHeader: string | undefined, port: number): boolean {
+  if (hostHeader === undefined) {
+    return false;
+  }
+  const host = hostHeader.trim();
+  if (host.length === 0) {
+    return false;
+  }
+  const separator = host.lastIndexOf(":");
+  if (separator <= 0 || separator === host.length - 1) {
+    return false;
+  }
+  const hostname = host.slice(0, separator).toLowerCase();
+  const hostPort = host.slice(separator + 1);
+  if (hostname !== "127.0.0.1" && hostname !== "localhost") {
+    return false;
+  }
+  return hostPort === String(port);
+}
+
 function readBody(req: IncomingMessage, limit: number): Promise<Buffer | "too_large"> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let size = 0;
     let settled = false;
+    let overflow = false;
     const finish = (value: Buffer | "too_large"): void => {
       if (settled) {
         return;
@@ -138,10 +198,14 @@ function readBody(req: IncomingMessage, limit: number): Promise<Buffer | "too_la
       resolve(value);
     };
     req.on("data", (chunk: Buffer | string) => {
+      if (overflow) {
+        return;
+      }
       const buffer = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
       size += buffer.length;
       if (size > limit) {
-        req.destroy();
+        overflow = true;
+        chunks.length = 0;
         finish("too_large");
         return;
       }
@@ -157,6 +221,18 @@ function readBody(req: IncomingMessage, limit: number): Promise<Buffer | "too_la
       }
     });
   });
+}
+
+function rejectOversized(req: IncomingMessage, res: ServerResponse): void {
+  sendJson(res, 413, { error: "payload too large" }, { Connection: "close" });
+  const closeRequest = (): void => {
+    req.destroy();
+  };
+  if (res.writableFinished) {
+    closeRequest();
+    return;
+  }
+  res.once("finish", closeRequest);
 }
 
 function compactDecision(decision: ReviewDecision): ReviewDecision {
@@ -207,7 +283,7 @@ async function handleDecision(
   if (typeof declared === "string" && declared.length > 0) {
     const length = Number(declared);
     if (!Number.isFinite(length) || length > MAX_DECISION_BODY_BYTES) {
-      sendJson(res, 413, { error: "payload too large" });
+      rejectOversized(req, res);
       return;
     }
   }
@@ -219,7 +295,7 @@ async function handleDecision(
     return;
   }
   if (body === "too_large") {
-    sendJson(res, 413, { error: "payload too large" });
+    rejectOversized(req, res);
     return;
   }
   let parsed: unknown;
@@ -277,10 +353,13 @@ async function handle(
   req: IncomingMessage,
   res: ServerResponse,
 ): Promise<void> {
-  const host = req.headers.host ?? `${REVIEW_HOST}:${state.port}`;
+  if (!hostAllowed(req.headers.host, state.port)) {
+    sendJson(res, 403, { error: "host not allowed" });
+    return;
+  }
   let url: URL;
   try {
-    url = new URL(req.url ?? "/", `http://${host}`);
+    url = new URL(req.url ?? "/", `http://${REVIEW_HOST}:${state.port}`);
   } catch {
     sendJson(res, 400, { error: "invalid URL" });
     return;
@@ -377,21 +456,56 @@ export async function createReviewServer(options: ReviewServerOptions): Promise<
     });
   });
 
+  const sockets = new Set<Socket>();
+  const gate = createNetServer((socket) => {
+    sockets.add(socket);
+    socket.on("close", () => {
+      sockets.delete(socket);
+    });
+    let buffer = Buffer.alloc(0);
+    const onData = (chunk: Buffer): void => {
+      buffer = Buffer.concat([buffer, chunk]);
+      const end = buffer.indexOf("\r\n\r\n");
+      if (end === -1) {
+        if (buffer.length > 16_384) {
+          socket.destroy();
+        }
+        return;
+      }
+      socket.off("data", onData);
+      const host = readHostHeader(buffer.subarray(0, end).toString("latin1"));
+      if (!hostAllowed(host, state.port)) {
+        writeHostRejected(socket);
+        return;
+      }
+      socket.unshift(buffer);
+      server.emit("connection", socket);
+    };
+    socket.on("data", onData);
+    socket.on("error", () => {
+      socket.destroy();
+    });
+  });
+
   await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(requestedPort, REVIEW_HOST, () => {
-      server.off("error", reject);
+    gate.once("error", reject);
+    gate.listen(requestedPort, REVIEW_HOST, () => {
+      gate.off("error", reject);
+      const bound = gate.address();
+      if (bound !== null && typeof bound !== "string") {
+        state.port = bound.port;
+      }
       resolve();
     });
   });
 
-  const address = server.address();
+  const address = gate.address();
   if (address === null || typeof address === "string") {
-    server.close();
+    gate.close();
     throw new Error("review server did not bind a TCP port");
   }
   if (address.address !== REVIEW_HOST) {
-    server.close();
+    gate.close();
     throw new Error("review server must bind 127.0.0.1");
   }
   state.port = address.port;
@@ -399,14 +513,17 @@ export async function createReviewServer(options: ReviewServerOptions): Promise<
   return {
     close: () =>
       new Promise((resolve, reject) => {
-        server.close((error) => {
+        for (const socket of sockets) {
+          socket.destroy();
+        }
+        gate.close((error) => {
+          server.close();
           if (error) {
             reject(error);
             return;
           }
           resolve();
         });
-        server.closeAllConnections();
       }),
     port: address.port,
     url: `http://${REVIEW_HOST}:${address.port}`,

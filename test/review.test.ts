@@ -1,4 +1,5 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -57,6 +58,38 @@ function expectHeaders(response: Response): void {
   for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
     expect(response.headers.get(name)).toBe(value);
   }
+}
+
+function expectRawSecurityHeaders(raw: string): void {
+  for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
+    expect(raw.toLowerCase()).toContain(`${name.toLowerCase()}: ${value.toLowerCase()}`);
+  }
+}
+
+function rawExchange(port: number, payload: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const socket = connect({ host: "127.0.0.1", port }, () => {
+      socket.write(payload);
+    });
+    const chunks: Buffer[] = [];
+    socket.on("data", (chunk: Buffer) => {
+      chunks.push(chunk);
+    });
+    socket.on("end", () => {
+      resolve(Buffer.concat(chunks).toString("utf8"));
+    });
+    socket.on("error", (error: Error) => {
+      reject(error);
+    });
+  });
+}
+
+function rawStatus(raw: string): number {
+  const match = /^HTTP\/1\.\d\s+(\d{3})/.exec(raw);
+  if (match?.[1] === undefined) {
+    throw new Error(`missing HTTP status in response: ${raw.slice(0, 80)}`);
+  }
+  return Number(match[1]);
 }
 
 describe("review preparation", () => {
@@ -134,6 +167,33 @@ describe("review decisions store", () => {
       const raw = await readFile(path, "utf8");
       expect(raw.endsWith("\n")).toBe(true);
       expect(raw).toContain('"version":1');
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("never follows a planted pid temp symlink and leaves no writer temp files", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "verdictrace-review-tmp-"));
+    try {
+      const path = join(directory, "review-decisions.json");
+      const victim = join(directory, "victim.txt");
+      await writeFile(victim, "do-not-touch");
+      const planted = `${path}.${process.pid}.tmp`;
+      await symlink(victim, planted);
+      const decision = {
+        action: "approve" as const,
+        case_key: "case-a",
+        updated_at: "2026-12-19T17:00:00.000Z",
+        verdict: "needs_review" as const,
+      };
+      await saveDecisions(path, [decision]);
+      expect(await readFile(victim, "utf8")).toBe("do-not-touch");
+      expect((await lstat(planted)).isSymbolicLink()).toBe(true);
+      expect(await loadDecisions(path)).toEqual([decision]);
+      const leftovers = (await readdir(directory)).filter(
+        (name) => name.endsWith(".tmp") && name !== `review-decisions.json.${process.pid}.tmp`,
+      );
+      expect(leftovers).toEqual([]);
     } finally {
       await rm(directory, { recursive: true, force: true });
     }
@@ -366,6 +426,76 @@ describe("review HTTP server", () => {
       const missing = await fetch(`${server.url}/nope`);
       expect(missing.status).toBe(404);
       expectHeaders(missing);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects foreign or missing Host headers on every route", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "verdictrace-review-host-"));
+    try {
+      const cases = await casesFrom(groupPath);
+      const server = await start(cases, join(directory, "decisions.json"));
+      const allowed = await fetch(`http://localhost:${server.port}/api/cases`);
+      expect(allowed.status).toBe(200);
+      expectHeaders(allowed);
+      const loopback = await fetch(`${server.url}/`);
+      expect(loopback.status).toBe(200);
+
+      const foreignHosts = [
+        "evil.example",
+        `evil.example:${server.port}`,
+        `127.0.0.1.nip.io:${server.port}`,
+        `[::1]:${server.port}`,
+        `127.0.0.1:${server.port + 1}`,
+      ];
+      for (const host of foreignHosts) {
+        for (const path of ["/", "/api/cases", "/api/export"]) {
+          const raw = await rawExchange(
+            server.port,
+            `GET ${path} HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\n\r\n`,
+          );
+          expect(rawStatus(raw)).toBe(403);
+          expect(raw).toContain('{"error":"host not allowed"}');
+          expectRawSecurityHeaders(raw);
+        }
+      }
+
+      for (const path of ["/", "/api/cases", "/api/export"]) {
+        const missingHost = await rawExchange(
+          server.port,
+          `GET ${path} HTTP/1.1\r\nConnection: close\r\n\r\n`,
+        );
+        expect(rawStatus(missingHost)).toBe(403);
+        expect(missingHost).toContain('{"error":"host not allowed"}');
+        expectRawSecurityHeaders(missingHost);
+      }
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("returns a clean 413 for an oversized chunked decision body", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "verdictrace-review-chunked-"));
+    try {
+      const cases = await casesFrom(groupPath);
+      const server = await start(cases, join(directory, "decisions.json"));
+      const body = "x".repeat(80 * 1024);
+      const raw = await rawExchange(
+        server.port,
+        [
+          "POST /api/decisions HTTP/1.1",
+          `Host: 127.0.0.1:${server.port}`,
+          "Content-Type: application/json",
+          "Transfer-Encoding: chunked",
+          "Connection: close",
+          "",
+          `${body.length.toString(16)}\r\n${body}\r\n0\r\n\r\n`,
+        ].join("\r\n"),
+      );
+      expect(rawStatus(raw)).toBe(413);
+      expect(raw).toContain('{"error":"payload too large"}');
+      expectRawSecurityHeaders(raw);
     } finally {
       await rm(directory, { recursive: true, force: true });
     }
