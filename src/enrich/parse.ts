@@ -217,6 +217,9 @@ export function parseKevCatalog(body: unknown): Map<CveId, KevFact> | undefined 
 }
 
 function unitInterval(value: string | number): number | null {
+  if (typeof value === "string" && value.trim().length === 0) {
+    return null;
+  }
   const numeric = typeof value === "number" ? value : Number(value);
   if (!Number.isFinite(numeric) || numeric < 0 || numeric > 1) {
     return null;
@@ -268,20 +271,38 @@ export function nvdFactFor(
   records: Map<CveId, NvdFact> | undefined,
   id: CveId,
   failure: LookupStatus,
+  chunkFailures?: ReadonlyMap<CveId, LookupStatus>,
 ): NvdFact {
   if (records === undefined) {
     return emptyNvd(failure);
   }
-  return records.get(id) ?? emptyNvd("absent");
+  const hit = records.get(id);
+  if (hit !== undefined) {
+    return hit;
+  }
+  const chunkFailure = chunkFailures?.get(id);
+  if (chunkFailure === "error" || chunkFailure === "timeout") {
+    return emptyNvd(chunkFailure);
+  }
+  return emptyNvd("absent");
 }
 
 export function epssFactFor(
   records: Map<CveId, EpssFact> | undefined,
   id: CveId,
   failure: LookupStatus,
+  chunkFailures?: ReadonlyMap<CveId, LookupStatus>,
 ): EpssFact {
   if (records === undefined) {
     return emptyEpss(failure);
   }
-  return records.get(id) ?? emptyEpss("absent");
+  const hit = records.get(id);
+  if (hit !== undefined) {
+    return hit;
+  }
+  const chunkFailure = chunkFailures?.get(id);
+  if (chunkFailure === "error" || chunkFailure === "timeout") {
+    return emptyEpss(chunkFailure);
+  }
+  return emptyEpss("absent");
 }

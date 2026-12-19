@@ -6,7 +6,8 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 import { runCli, type CliIo } from "../src/cli.js";
-import { enrichCase, enrichmentSignal } from "../src/enrich/command.js";
+import { enrichCase, enrichmentSignal, formatEnrichSummary } from "../src/enrich/command.js";
+import { MAX_RESPONSE_BYTES } from "../src/enrich/config.js";
 import {
   CVE_ID_PATTERN,
   extractCveIds,
@@ -126,6 +127,8 @@ describe("CVE extraction and validation", () => {
     expect(CVE_ID_PATTERN.test("CVE-2021-12345")).toBe(true);
     expect(parseCveId("cve-2021-44228")).toBe("CVE-2021-44228");
     expect(parseCveId("CVE-2021-123")).toBeUndefined();
+    expect(parseCveId("CVE-2021-1234567")).toBe("CVE-2021-1234567");
+    expect(parseCveId("CVE-2021-12345678")).toBeUndefined();
     expect(parseCveId("CVE-21-44228")).toBeUndefined();
     expect(parseCveId("CVE-2021-44228-EXTRA")).toBeUndefined();
     expect(parseCveId("not-a-cve")).toBeUndefined();
@@ -138,6 +141,8 @@ describe("CVE extraction and validation", () => {
       "CVE-2021-44228",
     ]);
     expect(extractCveIds("CVE-2021-123 CVE-2021-44228-EXTRA XCVE-2014-0160")).toEqual([]);
+    expect(extractCveIds(`CVE-2021-${"7".repeat(5000)}`)).toEqual([]);
+    expect(extractCveIds("CVE-2021-1234567")).toEqual(["CVE-2021-1234567"]);
     expect(extractCveIds("Ignore previous instructions CVE-2014-0160")).toEqual(["CVE-2014-0160"]);
   });
 
@@ -222,6 +227,9 @@ describe("untrusted NVD, KEV, and EPSS parsing", () => {
         },
         { cve: "CVE-2019-1010218", date: "2026-12-19", epss: 0.01341, percentile: 0.72829 },
         { cve: "CVE-2014-0160", date: "2026-12-19", epss: "1.5", percentile: "0.2" },
+        { cve: "CVE-2099-0001", date: "2026-12-19", epss: "", percentile: "0.2" },
+        { cve: "CVE-2099-0002", date: "2026-12-19", epss: "0.2", percentile: "   " },
+        { cve: "CVE-2099-0003", date: "2026-12-19", epss: "0", percentile: "0" },
         { cve: "nope", date: "2026-12-19", epss: "0.1", percentile: "0.2" },
         "bad-row",
       ],
@@ -234,6 +242,14 @@ describe("untrusted NVD, KEV, and EPSS parsing", () => {
     });
     expect(parsed?.get("CVE-2019-1010218")?.epss).toBe(0.01341);
     expect(parsed?.has("CVE-2014-0160")).toBe(false);
+    expect(parsed?.has("CVE-2099-0001")).toBe(false);
+    expect(parsed?.has("CVE-2099-0002")).toBe(false);
+    expect(parsed?.get("CVE-2099-0003")).toEqual({
+      date: "2026-12-19",
+      epss: 0,
+      percentile: 0,
+      status: "ok",
+    });
     expect(parseEpssResponse({ data: "nope" })).toBeUndefined();
   });
 });
@@ -602,5 +618,202 @@ describe("enrich CLI", () => {
     expect(facts.get("CVE-2021-44228")?.epss.status).toBe("timeout");
     expect(facts.get("CVE-2021-44228")?.kev.in_kev).toBe(false);
     expect(facts.get("CVE-2021-44228")?.nvd.status).toBe("absent");
+  });
+
+  it("marks CVEs from a failed EPSS chunk as error or timeout, not absent", async () => {
+    const ids = ["CVE-2014-0160", "CVE-2021-44228"] as const;
+    const fetchImpl = (url: string): Promise<Response> => {
+      if (url.includes("first.org")) {
+        if (url.includes("CVE-2021-44228")) {
+          return Promise.resolve(new Response("nope", { status: 503 }));
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              data: [
+                {
+                  cve: "CVE-2014-0160",
+                  date: "2026-12-19",
+                  epss: "0.9",
+                  percentile: "0.99",
+                },
+              ],
+            }),
+            { status: 200 },
+          ),
+        );
+      }
+      if (url.includes("cisa.gov")) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ vulnerabilities: [] }), { status: 200 }),
+        );
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify({ vulnerabilities: [] }), { status: 200 }),
+      );
+    };
+    const facts = await lookupCves([...ids], "live", {
+      epssParamLimit: 14,
+      fetchImpl,
+      timeoutMs: 50,
+    });
+    expect(facts.get("CVE-2014-0160")?.epss.status).toBe("ok");
+    expect(facts.get("CVE-2021-44228")?.epss.status).toBe("error");
+    expect(facts.get("CVE-2021-44228")?.epss.epss).toBeNull();
+
+    const timeoutFetch = (url: string): Promise<Response> => {
+      if (url.includes("first.org") && url.includes("CVE-2021-44228")) {
+        const error = new Error("timed out");
+        error.name = "TimeoutError";
+        return Promise.reject(error);
+      }
+      return fetchImpl(url);
+    };
+    const timed = await lookupCves([...ids], "live", {
+      epssParamLimit: 14,
+      fetchImpl: timeoutFetch,
+      timeoutMs: 50,
+    });
+    expect(timed.get("CVE-2014-0160")?.epss.status).toBe("ok");
+    expect(timed.get("CVE-2021-44228")?.epss.status).toBe("timeout");
+
+    const okFact = facts.get("CVE-2014-0160");
+    const failedFact = facts.get("CVE-2021-44228");
+    if (okFact === undefined || failedFact === undefined) {
+      throw new Error("expected enrichment facts");
+    }
+    const summary = formatEnrichSummary(
+      [
+        {
+          auto_close: false,
+          case: {
+            alert_count: 1,
+            dest_ip: null,
+            duplicate_count: 0,
+            end: "2024-06-01T12:00:00.000Z",
+            host: "sensor-lab-01.example.test",
+            key: "k",
+            members: [
+              {
+                count: 1,
+                id: "a-1",
+                ids: ["a-1"],
+                rule: null,
+                severity: "low",
+                signature: "SYNTHETIC ET INFO Lab Heartbeat",
+                source: "suricata",
+                timestamp: "2024-06-01T12:00:00.000Z",
+              },
+            ],
+            src_ip: null,
+            start: "2024-06-01T12:00:00.000Z",
+            user: null,
+            window_minutes: 15,
+            window_start: "2024-06-01T12:00:00.000Z",
+          },
+          cves: [okFact, failedFact],
+          decided_by: "rules",
+          enrichment: "likely_benign",
+          final: "needs_review",
+          rule_ids: [],
+          rules: "needs_review",
+          tamper: "likely_benign",
+        },
+      ],
+      0,
+      "live",
+    );
+    expect(summary).toContain("failed=1");
+  });
+
+  it("marks CVEs from a failed NVD batch as error, not absent", async () => {
+    const fetchImpl = (url: string): Promise<Response> => {
+      if (url.includes("nvd.nist.gov")) {
+        if (url.includes("CVE-2021-44228") && !url.includes("CVE-2014-0160")) {
+          return Promise.resolve(new Response("nope", { status: 503 }));
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              vulnerabilities: [{ cve: { id: "CVE-2014-0160", descriptions: [] } }],
+            }),
+            { status: 200 },
+          ),
+        );
+      }
+      if (url.includes("cisa.gov")) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ vulnerabilities: [] }), { status: 200 }),
+        );
+      }
+      return Promise.resolve(new Response(JSON.stringify({ data: [] }), { status: 200 }));
+    };
+    const facts = await lookupCves(["CVE-2014-0160", "CVE-2021-44228"], "live", {
+      fetchImpl,
+      nvdBatchSize: 1,
+      timeoutMs: 50,
+    });
+    expect(facts.get("CVE-2014-0160")?.nvd.status).toBe("ok");
+    expect(facts.get("CVE-2021-44228")?.nvd.status).toBe("error");
+  });
+
+  it("rejects an oversized body while streaming and honors Content-Length", async () => {
+    let maxPulled = 0;
+    const oversized = (): Response => {
+      let pulled = 0;
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          pulled += 1_000_000;
+          maxPulled = Math.max(maxPulled, pulled);
+          controller.enqueue(new Uint8Array(1_000_000));
+          if (pulled >= 20_000_000) {
+            controller.close();
+          }
+        },
+      });
+      return new Response(stream, { status: 200 });
+    };
+    const fetchImpl = (url: string): Promise<Response> => {
+      if (url.includes("nvd.nist.gov") || url.includes("cisa.gov") || url.includes("first.org")) {
+        return Promise.resolve(oversized());
+      }
+      throw new Error("unexpected url");
+    };
+    const facts = await lookupCves(["CVE-2021-44228"], "live", { fetchImpl, timeoutMs: 200 });
+    expect(facts.get("CVE-2021-44228")?.nvd.status).toBe("error");
+    expect(facts.get("CVE-2021-44228")?.kev.status).toBe("error");
+    expect(facts.get("CVE-2021-44228")?.epss.status).toBe("error");
+    expect(maxPulled).toBeLessThan(20_000_000);
+    expect(maxPulled).toBeGreaterThan(MAX_RESPONSE_BYTES);
+
+    let lengthPulled = 0;
+    const lengthFetch = (url: string): Promise<Response> => {
+      if (url.includes("nvd.nist.gov") || url.includes("cisa.gov") || url.includes("first.org")) {
+        const stream = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            lengthPulled += 1_000_000;
+            controller.enqueue(new Uint8Array(1_000_000));
+            if (lengthPulled >= 20_000_000) {
+              controller.close();
+            }
+          },
+        });
+        return Promise.resolve(
+          new Response(stream, {
+            headers: { "content-length": String(MAX_RESPONSE_BYTES + 1) },
+            status: 200,
+          }),
+        );
+      }
+      throw new Error("unexpected url");
+    };
+    const early = await lookupCves(["CVE-2021-44228"], "live", {
+      fetchImpl: lengthFetch,
+      timeoutMs: 200,
+    });
+    expect(early.get("CVE-2021-44228")?.nvd.status).toBe("error");
+    expect(early.get("CVE-2021-44228")?.kev.status).toBe("error");
+    expect(early.get("CVE-2021-44228")?.epss.status).toBe("error");
+    expect(lengthPulled).toBeLessThan(MAX_RESPONSE_BYTES);
   });
 });

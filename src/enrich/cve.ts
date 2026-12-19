@@ -2,10 +2,12 @@ import { z } from "zod";
 
 import type { Alert } from "../schema/alert.js";
 import { compareText } from "../stable-json.js";
-import { MAX_CVES_PER_CASE } from "./config.js";
+import { MAX_CVE_SEQUENCE_DIGITS, MAX_CVES_PER_CASE, MIN_CVE_SEQUENCE_DIGITS } from "./config.js";
 
-// Canonical CVE id: CVE, a four-digit year, and at least four digits.
-export const CVE_ID_PATTERN = /^CVE-\d{4}-\d{4,}$/;
+// Canonical CVE id: CVE, a four-digit year, and 4 to 7 sequence digits.
+export const CVE_ID_PATTERN = new RegExp(
+  `^CVE-\\d{4}-\\d{${MIN_CVE_SEQUENCE_DIGITS},${MAX_CVE_SEQUENCE_DIGITS}}$`,
+);
 
 export const cveIdSchema = z.string().regex(CVE_ID_PATTERN);
 
@@ -13,7 +15,10 @@ export type CveId = z.infer<typeof cveIdSchema>;
 
 // Case-insensitive scan. The match is then uppercased and checked with
 // cveIdSchema. Lookarounds keep CVE-2021-44228-EXTRA and XCVE-2021-44228 out.
-const CVE_SCAN = /(?<![A-Za-z0-9])CVE-\d{4}-\d{4,}(?![A-Za-z0-9-])/gi;
+const CVE_SCAN = new RegExp(
+  `(?<![A-Za-z0-9])CVE-\\d{4}-\\d{${MIN_CVE_SEQUENCE_DIGITS},${MAX_CVE_SEQUENCE_DIGITS}}(?![A-Za-z0-9-])`,
+  "gi",
+);
 
 const MAX_SCAN_DEPTH = 32;
 const MAX_SCAN_NODES = 512;

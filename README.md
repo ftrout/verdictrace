@@ -2,7 +2,7 @@
 
 Security alert triage and enrichment agent for the xAI API. It turns heterogeneous detection alerts into one normalized schema, groups them into cases, and proposes a rules-only verdict. A raise-only policy can combine that verdict with a tamper floor and a model verdict. Triage can ask Grok for one structured decision per case. Enrichment adds read-only NVD, CISA KEV, and FIRST EPSS facts for CVE ids found in those cases. Mock triage and fixture enrichment are the defaults and do not use the network.
 
-**Status: milestone 5 of 9.** Grouping, the rules baseline, the 20 provisional labels, the decision schema, the raise-only policy, and mock-mode Grok triage are in place. Enrichment extracts strict `CVE-YYYY-NNNN+` ids from case alerts, attaches NVD, KEV, and EPSS facts, and can only raise the verdict. `auto_close` stays false. The default path reads recorded fixtures and does not call NVD, CISA, FIRST, or the xAI API.
+**Status: milestone 5 of 9.** Grouping, the rules baseline, the 20 provisional labels, the decision schema, the raise-only policy, and mock-mode Grok triage are in place. Enrichment extracts strict `CVE-YYYY-NNNN` ids (4 to 7 sequence digits) from case alerts, attaches NVD, KEV, and EPSS facts, and can only raise the verdict. `auto_close` stays false. The default path reads recorded fixtures and does not call NVD, CISA, FIRST, or the xAI API.
 
 ## Planned milestones
 
@@ -151,7 +151,7 @@ npx verdictrace compare fixtures/group-sample.jsonl --from .verdictrace/triage.j
 
 `verdictrace enrich <file>` groups the file and writes one JSON line per case to stdout. JSON object keys are sorted at every level. The summary goes to stderr. Each line carries the case view, the CVE facts, the rules verdict, the tamper floor, the enrichment floor, the final verdict, `decided_by`, the enrichment `rule_ids`, and `auto_close: false`.
 
-CVE ids are read from alert `id`, `host`, `user`, `signature`, `rule`, provenance path, and raw keys and values at every depth. The scan is case-insensitive. Each match is uppercased and must then equal `CVE-YYYY-NNNN+` (four-digit year, at least four digits). `CVE-2021-123`, `CVE-2021-44228-EXTRA`, and `XCVE-2014-0160` are ignored. Alert text is data. The scanner does not evaluate it. A case keeps at most 32 distinct ids, sorted. A run looks up at most 100 distinct ids.
+CVE ids are read from alert `id`, `host`, `user`, `signature`, `rule`, provenance path, and raw keys and values at every depth. The scan is case-insensitive. Each match is uppercased and must then equal `CVE-YYYY-NNNN` with a four-digit year and 4 to 7 sequence digits. `CVE-2021-123`, `CVE-2021-44228-EXTRA`, `XCVE-2014-0160`, and a sequence longer than 7 digits are ignored. Alert text is data. The scanner does not evaluate it. A case keeps at most 32 distinct ids, sorted. A run looks up at most 100 distinct ids.
 
 Each CVE object has `cve_id`, `nvd`, `kev`, and `epss`. A source `status` is `ok`, `absent`, `error`, or `timeout`.
 
@@ -161,7 +161,7 @@ Each CVE object has `cve_id`, `nvd`, `kev`, and `epss`. A source `status` is `ok
 | `kev`  | CISA Known Exploited Vulnerabilities catalog | `in_kev`, `date_added`, `due_date`, `known_ransomware_campaign_use`, `vendor_project`, `product`, `vulnerability_name`, `required_action`                    |
 | `epss` | FIRST EPSS API                               | `epss` probability, `percentile`, score `date`                                                                                                               |
 
-NVD prefers CVSS v4.0, then v3.1, then v3.0, then v2.0, and prefers a Primary metric. External JSON is parsed with Zod. Extra fields are ignored. A row whose CVE id fails the strict schema is dropped. A missing CVE is `absent`. A failed or timed-out source is `error` or `timeout` and does not erase facts from the other sources.
+NVD prefers CVSS v4.0, then v3.1, then v3.0, then v2.0, and prefers a Primary metric. External JSON is parsed with Zod. Extra fields are ignored. A row whose CVE id fails the strict schema is dropped. A blank EPSS or percentile string is dropped, not read as 0. A missing CVE is `absent`. A failed or timed-out source is `error` or `timeout` and does not erase facts from the other sources. When NVD or EPSS is requested in more than one batch, a CVE from a failed batch keeps that batch's `error` or `timeout` status. CVEs from a successful batch stay `ok` or `absent`.
 
 Enrichment is raise-only. `kev-listed` sets the enrichment floor to `likely_malicious`. `nvd-high` (CVSS `HIGH` or `CRITICAL`) and `epss-high` (EPSS at least 0.5) set it to `needs_review` when KEV did not fire. The final verdict is the maximum of the rules verdict, the tamper floor, and that enrichment floor. A failed lookup does not raise and does not lower. Canary or instruction-like text still holds the tamper floor at `needs_review`. `auto_close` is always false. `group --baseline`, `score`, `triage`, and `compare` are unchanged.
 
@@ -175,7 +175,7 @@ Live requests are HTTPS GET:
 - `https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json` (one catalog download)
 - `https://api.first.org/data/v1/epss?cve=` (the `cve` parameter stays within 2000 characters)
 
-Each request times out after 30 seconds and is retried once. Redirects are refused. A response larger than 8 MB is refused. One upstream failure leaves the other sources intact. The process still exits 0 after writing the partial facts, unless the alerts file itself could not be read.
+Each request times out after 30 seconds and is retried once. Redirects are refused. A response larger than 8 MB is refused. If `Content-Length` is over 8 MB, the body is not read. Otherwise the body is read in chunks and cancelled as soon as the accumulated size passes 8 MB. One upstream failure leaves the other sources intact. The process still exits 0 after writing the partial facts, unless the alerts file itself could not be read.
 
 Gated live enrichment, from the repo root, after `npm ci` and `npm run build`. This talks to public NVD, CISA, and FIRST endpoints. It does not call the xAI API and does not need a paid key. Do not run it in CI.
 

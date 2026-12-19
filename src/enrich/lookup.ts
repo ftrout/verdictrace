@@ -45,18 +45,28 @@ export class EnrichFixtureError extends Error {
 export type FetchLike = (input: string, init: RequestInit) => Promise<Response>;
 
 export type LookupOptions = {
+  epssParamLimit?: number;
   fetchImpl?: FetchLike;
   nvdApiKey?: string;
+  nvdBatchSize?: number;
   timeoutMs?: number;
 };
 
 type SourceMaps = {
   epss: Map<CveId, EpssFact> | undefined;
   epssFailure: LookupStatus;
+  epssFailures: Map<CveId, LookupStatus>;
   kev: Map<CveId, KevFact> | undefined;
   kevFailure: LookupStatus;
   nvd: Map<CveId, NvdFact> | undefined;
   nvdFailure: LookupStatus;
+  nvdFailures: Map<CveId, LookupStatus>;
+};
+
+type ChunkedRecords<T> = {
+  failures: Map<CveId, LookupStatus>;
+  records: Map<CveId, T> | undefined;
+  sourceFailure: LookupStatus;
 };
 
 function fixturePath(name: string): string {
@@ -108,13 +118,13 @@ function chunk<T>(items: readonly T[], size: number): T[][] {
   return groups;
 }
 
-function epssChunks(ids: readonly CveId[]): CveId[][] {
+function epssChunks(ids: readonly CveId[], limit: number): CveId[][] {
   const groups: CveId[][] = [];
   let current: CveId[] = [];
   let length = 0;
   for (const id of ids) {
     const extra = current.length === 0 ? id.length : id.length + 1;
-    if (current.length > 0 && length + extra > EPSS_CVE_PARAM_LIMIT) {
+    if (current.length > 0 && length + extra > limit) {
       groups.push(current);
       current = [];
       length = 0;
@@ -128,13 +138,83 @@ function epssChunks(ids: readonly CveId[]): CveId[][] {
   return groups;
 }
 
+function contentLengthOverCap(response: Response): boolean {
+  const header = response.headers.get("content-length");
+  if (header === null || header.trim().length === 0) {
+    return false;
+  }
+  const length = Number(header);
+  return Number.isFinite(length) && length > MAX_RESPONSE_BYTES;
+}
+
+async function cancelBody(response: Response): Promise<void> {
+  try {
+    await response.body?.cancel();
+  } catch {
+    // The body may already be closed or locked.
+  }
+}
+
+function asBytes(value: unknown): Uint8Array {
+  if (value instanceof Uint8Array) {
+    return value;
+  }
+  throw new Error("response chunk is not bytes");
+}
+
 async function readBody(response: Response): Promise<unknown> {
-  const buffer = await response.arrayBuffer();
-  if (buffer.byteLength > MAX_RESPONSE_BYTES) {
+  if (contentLengthOverCap(response)) {
+    await cancelBody(response);
     throw new Error("response too large");
   }
-  const text = new TextDecoder("utf-8", { fatal: false }).decode(buffer);
+  const stream = response.body;
+  if (stream === null) {
+    throw new Error("response body is missing");
+  }
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const chunk = await reader.read();
+      if (chunk.done) {
+        break;
+      }
+      const value = asBytes(chunk.value);
+      total += value.byteLength;
+      if (total > MAX_RESPONSE_BYTES) {
+        await reader.cancel();
+        throw new Error("response too large");
+      }
+      chunks.push(value);
+    }
+  } catch (error) {
+    try {
+      await reader.cancel();
+    } catch {
+      // Ignore a cancel failure after the size check already failed.
+    }
+    throw error;
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  const text = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
   return JSON.parse(text) as unknown;
+}
+
+function markChunkFailure(
+  failures: Map<CveId, LookupStatus>,
+  ids: readonly CveId[],
+  status: LookupStatus,
+): void {
+  const recorded = status === "timeout" ? "timeout" : "error";
+  for (const id of ids) {
+    failures.set(id, recorded);
+  }
 }
 
 async function fetchJson(
@@ -213,33 +293,39 @@ async function loadFixtureMaps(): Promise<SourceMaps> {
   return {
     epss,
     epssFailure: "error",
+    epssFailures: new Map(),
     kev,
     kevFailure: "error",
     nvd,
     nvdFailure: "error",
+    nvdFailures: new Map(),
   };
 }
 
 async function liveNvd(
   ids: readonly CveId[],
   options: LookupOptions,
-): Promise<{ failure: LookupStatus; records: Map<CveId, NvdFact> | undefined }> {
+): Promise<ChunkedRecords<NvdFact>> {
   if (ids.length === 0) {
-    return { failure: "error", records: new Map() };
+    return { failures: new Map(), records: new Map(), sourceFailure: "error" };
   }
   const records = new Map<CveId, NvdFact>();
-  let failure: LookupStatus = "error";
+  const failures = new Map<CveId, LookupStatus>();
+  let sourceFailure: LookupStatus = "error";
   let anyOk = false;
-  for (const group of chunk(ids, NVD_CVE_BATCH)) {
+  const batchSize = options.nvdBatchSize ?? NVD_CVE_BATCH;
+  for (const group of chunk(ids, batchSize)) {
     const url = `${NVD_CVE_URL}?cveIds=${group.map(encodeURIComponent).join(",")}`;
     const result = await fetchJson(url, nvdHeaders(options.nvdApiKey), options);
     if (result.status !== "ok") {
-      failure = result.status;
+      sourceFailure = result.status;
+      markChunkFailure(failures, group, result.status);
       continue;
     }
     const parsed = parseNvdBatch(result.body);
     if (parsed === undefined) {
-      failure = "error";
+      sourceFailure = "error";
+      markChunkFailure(failures, group, "error");
       continue;
     }
     anyOk = true;
@@ -248,9 +334,9 @@ async function liveNvd(
     }
   }
   if (!anyOk) {
-    return { failure, records: undefined };
+    return { failures, records: undefined, sourceFailure };
   }
-  return { failure: "error", records };
+  return { failures, records, sourceFailure: "error" };
 }
 
 async function liveKev(
@@ -274,23 +360,27 @@ async function liveKev(
 async function liveEpss(
   ids: readonly CveId[],
   options: LookupOptions,
-): Promise<{ failure: LookupStatus; records: Map<CveId, EpssFact> | undefined }> {
+): Promise<ChunkedRecords<EpssFact>> {
   if (ids.length === 0) {
-    return { failure: "error", records: new Map() };
+    return { failures: new Map(), records: new Map(), sourceFailure: "error" };
   }
   const records = new Map<CveId, EpssFact>();
-  let failure: LookupStatus = "error";
+  const failures = new Map<CveId, LookupStatus>();
+  let sourceFailure: LookupStatus = "error";
   let anyOk = false;
-  for (const group of epssChunks(ids)) {
+  const paramLimit = options.epssParamLimit ?? EPSS_CVE_PARAM_LIMIT;
+  for (const group of epssChunks(ids, paramLimit)) {
     const url = `${EPSS_URL}?cve=${group.map(encodeURIComponent).join(",")}`;
     const result = await fetchJson(url, publicHeaders(), options);
     if (result.status !== "ok") {
-      failure = result.status;
+      sourceFailure = result.status;
+      markChunkFailure(failures, group, result.status);
       continue;
     }
     const parsed = parseEpssResponse(result.body);
     if (parsed === undefined) {
-      failure = "error";
+      sourceFailure = "error";
+      markChunkFailure(failures, group, "error");
       continue;
     }
     anyOk = true;
@@ -299,17 +389,17 @@ async function liveEpss(
     }
   }
   if (!anyOk) {
-    return { failure, records: undefined };
+    return { failures, records: undefined, sourceFailure };
   }
-  return { failure: "error", records };
+  return { failures, records, sourceFailure: "error" };
 }
 
 function factsFor(id: CveId, maps: SourceMaps): CveEnrichment {
   return {
     cve_id: id,
-    epss: epssFactFor(maps.epss, id, maps.epssFailure),
+    epss: epssFactFor(maps.epss, id, maps.epssFailure, maps.epssFailures),
     kev: kevFactFor(maps.kev, id, maps.kevFailure),
-    nvd: nvdFactFor(maps.nvd, id, maps.nvdFailure),
+    nvd: nvdFactFor(maps.nvd, id, maps.nvdFailure, maps.nvdFailures),
   };
 }
 
@@ -341,11 +431,13 @@ export async function lookupCves(
           ]);
           return {
             epss: epss.records,
-            epssFailure: epss.failure,
+            epssFailure: epss.sourceFailure,
+            epssFailures: epss.failures,
             kev: kev.records,
             kevFailure: kev.failure,
             nvd: nvd.records,
-            nvdFailure: nvd.failure,
+            nvdFailure: nvd.sourceFailure,
+            nvdFailures: nvd.failures,
           };
         })();
 

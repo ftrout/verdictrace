@@ -26,6 +26,11 @@ export const NVD_CVE_BATCH = 100;
 
 export const EPSS_CVE_PARAM_LIMIT = 2000;
 
+// CVE sequence numbers are 4 to 7 digits. Longer tokens are ignored so a
+// pathological id cannot be extracted or sent upstream.
+export const MIN_CVE_SEQUENCE_DIGITS = 4;
+export const MAX_CVE_SEQUENCE_DIGITS = 7;
+
 export const MAX_CVES_PER_CASE = 32;
 
 export const MAX_CVES_PER_RUN = 100;
