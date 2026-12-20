@@ -321,7 +321,8 @@ export class Ledger {
   private directoryReady = false;
   // reserve and reconcile run one at a time, so the ledger file is never
   // written twice at once. A reservation still uses the estimate; the actual
-  // cost replaces it in reconcile. A run therefore makes one call at a time.
+  // cost replaces it in reconcile. Model calls themselves are not queued and
+  // can overlap; only the ledger writes around them (each one fsynced) are.
   private queue: Promise<unknown> = Promise.resolve();
 
   private constructor(path: string, now: () => Date, file: LedgerFile) {

@@ -1256,13 +1256,30 @@ describe("concurrent triage and the ledger", () => {
     );
   }
 
-  // Resolves each call on a later tick, so several calls are in flight at once.
-  function delayedTransport(state: { active: number; calls: number; peak: number }): Transport {
+  // Holds each call until the next call has started (the last expected call is
+  // not held), so calls overlap however long a ledger write takes. A fixed
+  // delay does not do that: each reservation fsyncs the ledger, which can take
+  // longer than the delay (about 4 ms with F_FULLFSYNC on macOS), so every call
+  // finished before the next one began. If calls ever really serialize, this
+  // transport waits forever and the test times out instead of passing.
+  function delayedTransport(
+    state: { active: number; calls: number; peak: number },
+    expectedCalls: number,
+  ): Transport {
+    const held: (() => void)[] = [];
     return async (_body, init) => {
       state.calls += 1;
+      const call = state.calls;
       state.active += 1;
       state.peak = Math.max(state.peak, state.active);
-      await new Promise((resolve) => setTimeout(resolve, 1 + (state.calls % 3)));
+      for (const release of held.splice(0)) {
+        release();
+      }
+      if (call < expectedCalls) {
+        await new Promise<void>((resolve) => held.push(resolve));
+      }
+      // Calls finish out of input order.
+      await new Promise((resolve) => setTimeout(resolve, call % 3));
       state.active -= 1;
       const alertId = JSON.parse(init.caseKey) as { host: string };
       return decisionBody(alertId.host.replace(/^host-(\d+)\..*$/, "id-$1"), "needs_review");
@@ -1277,7 +1294,7 @@ describe("concurrent triage and the ledger", () => {
       const result = await triageCases(cases, {
         concurrency: 4,
         ledgerPath: path,
-        transport: delayedTransport(state),
+        transport: delayedTransport(state, cases.length),
       });
       expect(state.peak).toBeGreaterThan(1);
       expect(state.peak).toBeLessThanOrEqual(4);
@@ -1298,7 +1315,7 @@ describe("concurrent triage and the ledger", () => {
       const result = await triageCases(cases, {
         concurrency: 4,
         ledgerPath: path,
-        transport: delayedTransport(state),
+        transport: delayedTransport(state, RUN_CALL_CAP),
       });
       expect(state.calls).toBe(RUN_CALL_CAP);
       expect(result.calls).toBe(RUN_CALL_CAP);
