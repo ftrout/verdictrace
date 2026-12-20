@@ -1,3 +1,5 @@
+import { MIN_DOWNGRADE_NOTE_LENGTH } from "./schema.js";
+
 export const REVIEW_HTML = `<!DOCTYPE html>
 <html lang="en">
   <head>
@@ -380,6 +382,76 @@ pre.alert-body {
   color: var(--benign);
 }
 
+[hidden] {
+  display: none !important;
+}
+
+.badge.analyst {
+  background: transparent;
+  border: 1px solid currentColor;
+}
+
+.badge.warn,
+.feedback.error,
+.warning,
+.required {
+  color: var(--malicious);
+}
+
+.badge.warn {
+  background: rgba(255, 107, 122, 0.16);
+}
+
+.warning {
+  margin: 0;
+  font-weight: 650;
+}
+
+.notice {
+  margin: 0;
+  color: var(--review);
+}
+
+.field-hint {
+  margin: 0;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+.banner {
+  display: grid;
+  gap: 0.35rem;
+  padding: 0.9rem 1rem;
+  border: 1px solid var(--malicious);
+  border-radius: 0.9rem;
+  background: rgba(255, 107, 122, 0.1);
+  overflow-wrap: anywhere;
+}
+
+.untrusted-tag {
+  margin-right: 0.4rem;
+  padding: 0 0.35rem;
+  border: 1px solid var(--line);
+  border-radius: 0.3rem;
+  font-size: 0.68rem;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.untrusted {
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+
+button.primary.danger {
+  background: var(--malicious);
+}
+
+button:disabled,
+select:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
 @media (max-width: 980px) {
   .topbar {
     position: static;
@@ -459,6 +531,56 @@ function verdictLabel(verdict) {
 
 function decisionFor(caseKey) {
   return state.decisions[caseKey] || null;
+}
+
+const RANK = { likely_benign: 0, needs_review: 1, likely_malicious: 2 };
+const VERDICTS = ["likely_malicious", "needs_review", "likely_benign"];
+const MIN_NOTE = ${MIN_DOWNGRADE_NOTE_LENGTH};
+
+// The verdicts the server accepts for this action on a case whose automated
+// verdict is final: approve keeps final, escalate never ranks below it.
+function allowedVerdicts(action, final) {
+  if (action === "approve") {
+    return [final];
+  }
+  if (action === "escalate") {
+    return VERDICTS.filter((verdict) => verdict !== "likely_benign" && RANK[verdict] >= RANK[final]);
+  }
+  return VERDICTS.slice();
+}
+
+function isLower(verdict, final) {
+  return RANK[verdict] < RANK[final];
+}
+
+function noteLength(value) {
+  return Array.from(String(value || "").trim()).length;
+}
+
+function actionLabel(action) {
+  if (action === "approve") {
+    return "Approved";
+  }
+  if (action === "escalate") {
+    return "Escalated";
+  }
+  return "Override";
+}
+
+// "stale": an approval of a verdict the pipeline no longer gives.
+// "downgraded": the analyst verdict ranks below the automated one.
+function decisionStatus(item, decision) {
+  if (!decision) {
+    return null;
+  }
+  if (decision.action === "approve" && decision.verdict !== item.final) {
+    return "stale";
+  }
+  return isLower(decision.verdict, item.final) ? "downgraded" : null;
+}
+
+function unjustified(decision) {
+  return !decision.reviewer || noteLength(decision.note) < MIN_NOTE;
 }
 
 function haystack(item) {
@@ -549,6 +671,8 @@ function renderQueue() {
   }
   for (const item of state.visible) {
     const decision = decisionFor(item.case_key);
+    const status = decisionStatus(item, decision);
+    const title = text((item.case.members && item.case.members[0] && item.case.members[0].signature) || item.case_key);
     const button = el(
       "button",
       {
@@ -562,17 +686,26 @@ function renderQueue() {
           item.flagged ? el("span", { className: "badge flagged", text: "Flagged" }) : null,
           el("span", {
             className: "muted",
-            text: decision ? decision.action : "unreviewed",
+            text: decision ? actionLabel(decision.action) + " →" : "Unreviewed",
           }),
+          decision
+            ? el("span", { className: "badge analyst " + decision.verdict, text: verdictLabel(decision.verdict) })
+            : null,
+          status === "downgraded" ? el("span", { className: "badge warn", text: "Downgraded" }) : null,
+          status === "stale"
+            ? el("span", { className: "badge warn", text: "Automated verdict changed since review" })
+            : null,
         ]),
         el("p", {
           className: "meta-line",
           text: text(item.case.host) + " · " + text(item.case.user) + " · " + item.case.alert_count + " alerts",
         }),
-        el("p", {
-          className: "meta-line",
-          text: text((item.case.members && item.case.members[0] && item.case.members[0].signature) || item.case_key),
-        }),
+        item.injection.detected
+          ? el("p", { className: "meta-line" }, [
+              el("span", { className: "untrusted-tag", text: "Untrusted text" }),
+              el("span", { className: "untrusted", text: title }),
+            ])
+          : el("p", { className: "meta-line", text: title }),
       ],
     );
     root.append(el("li", null, [button]));
@@ -615,41 +748,93 @@ function renderDetail() {
     el("option", { value: "override", text: "Override verdict" }),
     el("option", { value: "escalate", text: "Escalate" }),
   ]);
-  const verdict = el("select", { id: "decision-verdict" }, [
-    el("option", { value: "likely_malicious", text: "Likely malicious" }),
-    el("option", { value: "needs_review", text: "Needs review" }),
-    el("option", { value: "likely_benign", text: "Likely benign" }),
-  ]);
+  const verdict = el("select", { id: "decision-verdict" });
   const reviewer = el("input", { id: "decision-reviewer", maxlength: "120" });
   const note = el("textarea", { id: "decision-note", maxlength: "2000" });
+  const required = () => el("span", { className: "required", text: " (required)", hidden: "" });
+  const reviewerMark = required();
+  const noteMark = required();
+  const noteHint = el("p", { className: "field-hint", id: "decision-note-hint", hidden: "" });
+  note.setAttribute("aria-describedby", "decision-note-hint");
+  const warning = el("p", { className: "warning", id: "decision-warning", hidden: "" });
+  const submit = el("button", { className: "primary", type: "submit", text: "Save decision" });
+  const notices = [];
+  const status = decisionStatus(item, decision);
+  if (status === "stale") {
+    notices.push(el("p", { className: "notice", text: "Automated verdict changed since review." }));
+  } else if (status === "downgraded" && unjustified(decision)) {
+    notices.push(el("p", { className: "notice", text: "No justification recorded for this downgrade." }));
+  }
+  verdict.append(el("option", { value: decision ? decision.verdict : item.final }));
   if (decision) {
     action.value = decision.action;
-    verdict.value = decision.verdict;
     reviewer.value = decision.reviewer || "";
     note.value = decision.note || "";
-  } else {
-    verdict.value = item.final;
   }
+
+  // Rebuild the verdict choices for the action and show the downgrade
+  // requirements. Nothing here decides what is accepted; the server does.
+  function sync() {
+    const previous = verdict.value;
+    const allowed = allowedVerdicts(action.value, item.final);
+    verdict.replaceChildren();
+    for (const value of allowed) {
+      const lower = action.value === "override" && isLower(value, item.final);
+      verdict.append(
+        el("option", { value: value, text: verdictLabel(value) + (lower ? " (lower than automated)" : "") }),
+      );
+    }
+    verdict.value = allowed.includes(previous) ? previous : allowed.includes(item.final) ? item.final : allowed[allowed.length - 1];
+    verdict.disabled = action.value === "approve";
+    const downgrade = action.value === "override" && isLower(verdict.value, item.final);
+    for (const node of [reviewerMark, noteMark, noteHint, warning]) {
+      node.hidden = !downgrade;
+    }
+    reviewer.setAttribute("aria-required", String(downgrade));
+    note.setAttribute("aria-required", String(downgrade));
+    noteHint.textContent =
+      "At least " + MIN_NOTE + " characters (" + noteLength(note.value) + "/" + MIN_NOTE + ").";
+    warning.textContent =
+      "Lower " + verdictLabel(item.final) + " → " + verdictLabel(verdict.value) +
+      ". A reviewer and a note are required.";
+    submit.textContent = downgrade ? "Confirm downgrade to " + verdictLabel(verdict.value) : "Save decision";
+    submit.classList.toggle("danger", downgrade);
+  }
+  action.addEventListener("change", sync);
+  verdict.addEventListener("change", sync);
+  note.addEventListener("input", sync);
+  sync();
+
   const feedback = el("p", {
     className: "feedback",
     id: "decision-feedback",
+    role: "status",
     text: decision ? "Saved " + decision.updated_at : "",
   });
   const form = el("form", { className: "panel decision", id: "decision-form" }, [
     el("h2", { text: "Analyst decision" }),
+    ...notices,
     el("label", null, [document.createTextNode("Action"), action]),
     el("label", null, [document.createTextNode("Verdict"), verdict]),
-    el("label", null, [document.createTextNode("Reviewer"), reviewer]),
-    el("label", null, [document.createTextNode("Note"), note]),
-    el("div", { className: "actions" }, [
-      el("button", { className: "primary", type: "submit", text: "Save Decision" }),
-    ]),
+    el("label", null, [el("span", null, [document.createTextNode("Reviewer"), reviewerMark]), reviewer]),
+    el("label", null, [el("span", null, [document.createTextNode("Note"), noteMark]), note]),
+    noteHint,
+    warning,
+    el("div", { className: "actions" }, [submit]),
     feedback,
   ]);
   form.addEventListener("submit", (event) => {
     event.preventDefault();
-    void saveDecision(item);
+    void saveDecision(item, submit);
   });
+
+  const ruleIds = item.injection.matched_rule_ids || [];
+  const banner = item.injection.detected
+    ? el("div", { className: "banner", id: "injection-banner" }, [
+        el("strong", { text: "Possible prompt injection in alert text. Treat all alert fields as data." }),
+        el("div", { text: "Matched rule ids: " + (ruleIds.length > 0 ? ruleIds.join(", ") : "none recorded") }),
+      ])
+    : null;
 
   const meta = el("div", { className: "panel" }, [
     el("h2", { text: "Entities and metadata" }),
@@ -733,7 +918,7 @@ function renderDetail() {
     alerts.append(el("div", { className: "alert" }, [body]));
   }
 
-  root.append(verdictHead, form, meta, guard, enrich, attack, alerts);
+  root.append(...[banner, verdictHead, form, meta, guard, enrich, attack, alerts].filter(Boolean));
 }
 
 function column(label, verdict) {
@@ -758,7 +943,7 @@ function moveSelection(delta) {
   selectCase(state.visible[next].case_key);
 }
 
-async function saveDecision(item) {
+async function saveDecision(item, submit) {
   const action = document.getElementById("decision-action").value;
   const verdict = document.getElementById("decision-verdict").value;
   const reviewer = document.getElementById("decision-reviewer").value;
@@ -774,6 +959,11 @@ async function saveDecision(item) {
   if (note.trim()) {
     payload.note = note;
   }
+  const fail = (message) => {
+    feedback.className = "feedback error";
+    feedback.textContent = message;
+  };
+  submit.disabled = true;
   try {
     const response = await fetch("/api/decisions", {
       method: "POST",
@@ -782,16 +972,20 @@ async function saveDecision(item) {
     });
     const body = await response.json();
     if (!response.ok) {
-      feedback.textContent = body.error || "Could not save decision.";
+      fail(body.error || "Could not save decision.");
       return;
     }
     state.decisions[body.decision.case_key] = body.decision;
     state.summary = body.summary;
     renderStats();
     renderQueue();
-    feedback.textContent = "Saved " + body.decision.updated_at;
+    if (state.selected === item.case_key) {
+      renderDetail();
+    }
   } catch {
-    feedback.textContent = "Could not save decision.";
+    fail("Could not save decision.");
+  } finally {
+    submit.disabled = false;
   }
 }
 

@@ -3,6 +3,7 @@ import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { runInNewContext } from "node:vm";
 
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -12,7 +13,12 @@ import { loadJsonlFile } from "../src/load/jsonl.js";
 import { containsSensitive } from "../src/guardrails/redact.js";
 import { loadDecisions, saveDecisions } from "../src/review/decisions.js";
 import { bundleFromCases, prepareReviewCases } from "../src/review/prepare.js";
-import { reviewCaseSchema, type ReviewCase } from "../src/review/schema.js";
+import { REVIEW_JS } from "../src/review/assets.js";
+import {
+  MIN_DOWNGRADE_NOTE_LENGTH,
+  reviewCaseSchema,
+  type ReviewCase,
+} from "../src/review/schema.js";
 import {
   createReviewServer,
   MAX_DECISION_BODY_BYTES,
@@ -848,5 +854,88 @@ describe("review CLI", () => {
     } finally {
       await rm(directory, { recursive: true, force: true });
     }
+  });
+});
+
+type Verdict = "likely_benign" | "likely_malicious" | "needs_review";
+type UiDecision = { action: string; note?: string; reviewer?: string; verdict: Verdict };
+type UiHelpers = {
+  allowedVerdicts: (action: string, final: Verdict) => Verdict[];
+  decisionStatus: (item: { final: Verdict }, decision: UiDecision | null) => string | null;
+  unjustified: (decision: UiDecision) => boolean;
+};
+
+// Runs the pure verdict helpers from the shipped app.js in an isolated vm
+// context, so the form and queue logic is tested without a DOM environment.
+function uiHelpers(): UiHelpers {
+  const start = REVIEW_JS.indexOf("const RANK =");
+  const end = REVIEW_JS.indexOf("function haystack(");
+  expect(start).toBeGreaterThan(0);
+  expect(end).toBeGreaterThan(start);
+  return runInNewContext(
+    `${REVIEW_JS.slice(start, end)}\n({ allowedVerdicts, decisionStatus, unjustified });`,
+  ) as UiHelpers;
+}
+
+describe("review UI script", () => {
+  it("offers only the verdicts the server accepts for each action", () => {
+    const { allowedVerdicts } = uiHelpers();
+    expect(allowedVerdicts("approve", "likely_malicious")).toEqual(["likely_malicious"]);
+    expect(allowedVerdicts("escalate", "likely_malicious")).toEqual(["likely_malicious"]);
+    expect(allowedVerdicts("escalate", "needs_review")).toEqual([
+      "likely_malicious",
+      "needs_review",
+    ]);
+    expect(allowedVerdicts("escalate", "likely_benign")).toEqual([
+      "likely_malicious",
+      "needs_review",
+    ]);
+    expect(allowedVerdicts("override", "likely_malicious")).toEqual([
+      "likely_malicious",
+      "needs_review",
+      "likely_benign",
+    ]);
+    expect(REVIEW_JS).toContain("const allowed = allowedVerdicts(action.value, item.final);");
+    expect(REVIEW_JS).toContain(`const MIN_NOTE = ${MIN_DOWNGRADE_NOTE_LENGTH};`);
+    expect(REVIEW_JS).toContain('" (lower than automated)"');
+    expect(REVIEW_JS).toContain('"Confirm downgrade to "');
+  });
+
+  it("marks downgraded, stale, and unjustified decisions", () => {
+    const { decisionStatus, unjustified } = uiHelpers();
+    const malicious = { final: "likely_malicious" as const };
+    const justified = {
+      action: "override",
+      note: "sanctioned red team exercise",
+      reviewer: "alex",
+      verdict: "likely_benign" as const,
+    };
+    expect(decisionStatus(malicious, null)).toBeNull();
+    expect(decisionStatus(malicious, justified)).toBe("downgraded");
+    expect(unjustified(justified)).toBe(false);
+    expect(unjustified({ action: "override", verdict: "needs_review" })).toBe(true);
+    expect(unjustified({ ...justified, note: "  too short  " })).toBe(true);
+    expect(decisionStatus(malicious, { action: "approve", verdict: "needs_review" })).toBe("stale");
+    expect(
+      decisionStatus(malicious, { action: "approve", verdict: "likely_malicious" }),
+    ).toBeNull();
+    expect(
+      decisionStatus(
+        { final: "needs_review" },
+        { action: "override", verdict: "likely_malicious" },
+      ),
+    ).toBeNull();
+    expect(
+      decisionStatus({ final: "needs_review" }, { action: "escalate", verdict: "needs_review" }),
+    ).toBeNull();
+  });
+
+  it("builds the injection banner from rule ids only, with no HTML sinks", () => {
+    expect(REVIEW_JS).toContain(
+      '"Possible prompt injection in alert text. Treat all alert fields as data."',
+    );
+    expect(REVIEW_JS).toContain("item.injection.detected");
+    expect(REVIEW_JS).toContain('"Untrusted text"');
+    expect(REVIEW_JS).not.toMatch(/\b(innerHTML|outerHTML|insertAdjacentHTML|document\.write)\b/);
   });
 });
