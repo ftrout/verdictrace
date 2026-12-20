@@ -11,7 +11,7 @@ import { groupAlerts } from "../src/group/cases.js";
 import { loadJsonlFile } from "../src/load/jsonl.js";
 import { containsSensitive } from "../src/guardrails/redact.js";
 import { loadDecisions, saveDecisions } from "../src/review/decisions.js";
-import { prepareReviewCases } from "../src/review/prepare.js";
+import { bundleFromCases, prepareReviewCases } from "../src/review/prepare.js";
 import { reviewCaseSchema, type ReviewCase } from "../src/review/schema.js";
 import {
   createReviewServer,
@@ -583,6 +583,230 @@ describe("review HTTP server", () => {
       expect(listed.decisions[0]?.action).toBe("override");
       expect(listed.decisions[0]?.verdict).toBe("likely_malicious");
       expect(listed.summary.reviewed).toBe(1);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  async function post(
+    server: ReviewServer,
+    body: Record<string, unknown>,
+  ): Promise<{ status: number; body: { error?: string; decision?: Record<string, unknown> } }> {
+    const response = await fetch(`${server.url}/api/decisions`, {
+      body: JSON.stringify(body),
+      headers: { "Content-Type": "application/json", Origin: server.url },
+      method: "POST",
+    });
+    return {
+      body: (await response.json()) as { error?: string; decision?: Record<string, unknown> },
+      status: response.status,
+    };
+  }
+
+  function caseWith(cases: ReviewCase[], final: ReviewCase["final"], skip = 0): ReviewCase {
+    const found = cases.filter((item) => item.final === final)[skip];
+    if (found === undefined) {
+      throw new Error(`expected a ${final} case`);
+    }
+    return found;
+  }
+
+  it("rejects a downgrade override without reviewer and note and leaves the file alone", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "verdictrace-review-down-"));
+    try {
+      const cases = await casesFrom(groupPath);
+      const decisionsPath = join(directory, "decisions.json");
+      const server = await start(cases, decisionsPath);
+      const malicious = caseWith(cases, "likely_malicious");
+      const base = { action: "override", case_key: malicious.case_key, verdict: "likely_benign" };
+      const note = "confirmed lab test traffic";
+      const unjustified = [
+        { ...base, note },
+        { ...base, note, reviewer: "   " },
+        { ...base, reviewer: "alex" },
+        { ...base, note: "  too short  ", reviewer: "alex" },
+        { ...base, note: "   ", reviewer: "alex" },
+        { ...base, note, reviewer: "alex", verdict: undefined },
+      ];
+
+      const first = await post(server, unjustified[0] ?? base);
+      expect(first).toEqual({
+        body: { error: "downgrade requires reviewer and note" },
+        status: 400,
+      });
+      await expect(lstat(decisionsPath)).rejects.toThrow();
+
+      const other = caseWith(cases, "needs_review");
+      expect((await post(server, { action: "approve", case_key: other.case_key })).status).toBe(
+        200,
+      );
+      const before = await readFile(decisionsPath);
+      for (const body of unjustified.slice(1, 5)) {
+        expect(await post(server, body)).toEqual({
+          body: { error: "downgrade requires reviewer and note" },
+          status: 400,
+        });
+      }
+      expect(await post(server, unjustified[5] ?? base)).toEqual({
+        body: { error: "invalid decision" },
+        status: 400,
+      });
+      expect((await readFile(decisionsPath)).equals(before)).toBe(true);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("stores a justified downgrade separately and keeps the automated verdict", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "verdictrace-review-just-"));
+    try {
+      const cases = await casesFrom(groupPath);
+      const decisionsPath = join(directory, "decisions.json");
+      const server = await start(cases, decisionsPath);
+      const malicious = caseWith(cases, "likely_malicious");
+      const boundary = caseWith(cases, "likely_malicious", 1);
+
+      const saved = await post(server, {
+        action: "override",
+        case_key: malicious.case_key,
+        note: "  confirmed lab test traffic  ",
+        reviewer: " alex ",
+        verdict: "likely_benign",
+      });
+      expect(saved.status).toBe(200);
+      expect(saved.body.decision).toMatchObject({
+        action: "override",
+        case_key: malicious.case_key,
+        note: "confirmed lab test traffic",
+        reviewer: "alex",
+        verdict: "likely_benign",
+      });
+      const atLimit = await post(server, {
+        action: "override",
+        case_key: boundary.case_key,
+        note: "0123456789",
+        reviewer: "alex",
+        verdict: "needs_review",
+      });
+      expect(atLimit.status).toBe(200);
+
+      const raw = JSON.parse(await readFile(decisionsPath, "utf8")) as { version: number };
+      expect(raw.version).toBe(1);
+      const stored = await loadDecisions(decisionsPath);
+      expect(stored.find((item) => item.case_key === malicious.case_key)).toEqual(
+        saved.body.decision,
+      );
+
+      for (const route of ["/api/cases", "/api/export"]) {
+        const payload = (await (await fetch(`${server.url}${route}`)).json()) as {
+          cases: ReviewCase[];
+        };
+        const view = payload.cases.find((item) => item.case_key === malicious.case_key);
+        expect(view?.final).toBe("likely_malicious");
+        expect(view?.auto_close).toBe(false);
+        expect(payload.cases.map((item) => item.final)).toEqual(cases.map((item) => item.final));
+      }
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("never lets escalate rank below the automated verdict", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "verdictrace-review-esc-"));
+    try {
+      const cases = await casesFrom(groupPath);
+      const server = await start(cases, join(directory, "decisions.json"));
+      const malicious = caseWith(cases, "likely_malicious");
+      const review = caseWith(cases, "needs_review");
+
+      expect(
+        await post(server, {
+          action: "escalate",
+          case_key: malicious.case_key,
+          note: "confirmed lab test traffic",
+          reviewer: "alex",
+          verdict: "needs_review",
+        }),
+      ).toEqual({ body: { error: "escalate cannot lower the verdict" }, status: 400 });
+      expect(
+        await post(server, {
+          action: "escalate",
+          case_key: review.case_key,
+          verdict: "likely_benign",
+        }),
+      ).toEqual({ body: { error: "escalate cannot lower the verdict" }, status: 400 });
+
+      const accepted = [
+        [malicious, "likely_malicious"],
+        [review, "needs_review"],
+        [review, "likely_malicious"],
+      ] as const;
+      for (const [item, verdict] of accepted) {
+        const result = await post(server, {
+          action: "escalate",
+          case_key: item.case_key,
+          verdict,
+        });
+        expect(result.status).toBe(200);
+        expect(result.body.decision?.verdict).toBe(verdict);
+      }
+
+      const benign = caseWith(cases, "likely_benign");
+      expect(
+        await post(server, {
+          action: "escalate",
+          case_key: benign.case_key,
+          verdict: "likely_benign",
+        }),
+      ).toEqual({ body: { error: "invalid decision" }, status: 400 });
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("loads a legacy unjustified downgrade and needs no note for approve, same-rank, or raise", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "verdictrace-review-legacy-"));
+    try {
+      const cases = await casesFrom(groupPath);
+      const decisionsPath = join(directory, "decisions.json");
+      const malicious = caseWith(cases, "likely_malicious");
+      const legacy = {
+        action: "override",
+        case_key: malicious.case_key,
+        updated_at: "2026-12-01T10:00:00.000Z",
+        verdict: "likely_benign",
+      };
+      await writeFile(decisionsPath, `${stableStringify({ decisions: [legacy], version: 1 })}\n`);
+
+      const loaded = await loadDecisions(decisionsPath);
+      expect(loaded).toEqual([legacy]);
+      const server = await createReviewServer({
+        bundle: bundleFromCases(cases, new Set(loaded.map((item) => item.case_key))),
+        decisions: loaded,
+        decisionsPath,
+        port: 0,
+      });
+      servers.push(server);
+      const listed = (await (await fetch(`${server.url}/api/cases`)).json()) as {
+        decisions: unknown[];
+      };
+      expect(listed.decisions).toEqual([legacy]);
+
+      const second = caseWith(cases, "likely_malicious", 1);
+      const review = caseWith(cases, "needs_review");
+      const benign = caseWith(cases, "likely_benign");
+      const plain = [
+        { action: "approve", case_key: second.case_key },
+        { action: "override", case_key: second.case_key, verdict: "likely_malicious" },
+        { action: "override", case_key: review.case_key, verdict: "likely_malicious" },
+        { action: "override", case_key: benign.case_key, verdict: "needs_review" },
+      ];
+      for (const body of plain) {
+        const result = await post(server, body);
+        expect(result.status).toBe(200);
+        expect(result.body.decision?.reviewer).toBeUndefined();
+        expect(result.body.decision?.note).toBeUndefined();
+      }
     } finally {
       await rm(directory, { recursive: true, force: true });
     }

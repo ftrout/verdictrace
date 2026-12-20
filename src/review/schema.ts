@@ -78,6 +78,20 @@ export const reviewDecisionSchema = z
     }
   });
 
+// A downgrade (an override below the automated final) needs a reviewer and a
+// note of at least this many characters after trimming.
+export const MIN_DOWNGRADE_NOTE_LENGTH = 10;
+
+// Field shapes only. The server reads this first so it can check the verdict
+// against the case, then runs reviewDecisionInputSchema for the remaining rules.
+export const reviewDecisionDraftSchema = z.strictObject({
+  action: reviewActionSchema,
+  case_key: z.string().min(1),
+  note: optionalTrimmed(2000),
+  reviewer: optionalTrimmed(120),
+  verdict: verdictSchema.optional(),
+});
+
 export const reviewDecisionInputSchema = z
   .strictObject({
     action: reviewActionSchema,
@@ -199,6 +213,7 @@ export type ReviewAction = z.infer<typeof reviewActionSchema>;
 export type ReviewPolicySource = z.infer<typeof reviewPolicySourceSchema>;
 export type ReviewDecision = z.infer<typeof reviewDecisionSchema>;
 export type ReviewDecisionInput = z.infer<typeof reviewDecisionInputSchema>;
+export type ReviewDecisionDraft = z.infer<typeof reviewDecisionDraftSchema>;
 export type ReviewDecisionFile = z.infer<typeof reviewDecisionFileSchema>;
 export type ReviewTriage = z.infer<typeof reviewTriageSchema>;
 export type ReviewCase = z.infer<typeof reviewCaseSchema>;

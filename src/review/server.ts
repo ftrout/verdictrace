@@ -1,17 +1,21 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { createServer as createNetServer, type Socket } from "node:net";
 
-import { verdictSchema, type Verdict } from "../baseline/rules.js";
+import { type Verdict } from "../baseline/rules.js";
+import { VERDICT_RANK } from "../policy/engine.js";
 import { stableStringify } from "../stable-json.js";
 import { REVIEW_CSS, REVIEW_HTML, REVIEW_JS } from "./assets.js";
 import { decisionsByKey, saveDecisions, upsertDecision } from "./decisions.js";
 import { summarizeReview } from "./prepare.js";
 import {
+  MIN_DOWNGRADE_NOTE_LENGTH,
+  reviewDecisionDraftSchema,
   reviewDecisionInputSchema,
   reviewDecisionSchema,
   type ReviewBundle,
   type ReviewCase,
   type ReviewDecision,
+  type ReviewDecisionDraft,
   type ReviewSummary,
 } from "./schema.js";
 
@@ -251,18 +255,38 @@ function compactDecision(decision: ReviewDecision): ReviewDecision {
   return reviewDecisionSchema.parse(next);
 }
 
+function justified(draft: ReviewDecisionDraft): boolean {
+  return (
+    draft.reviewer !== undefined &&
+    draft.reviewer.length > 0 &&
+    draft.note !== undefined &&
+    Array.from(draft.note).length >= MIN_DOWNGRADE_NOTE_LENGTH
+  );
+}
+
+// The analyst verdict for this case, or the error to send. Escalate never
+// ranks below the automated final; an override below it needs justification.
 function resolveVerdict(
   item: ReviewCase,
-  action: ReviewDecision["action"],
-  verdict: Verdict | undefined,
-): Verdict | undefined {
-  if (action === "approve") {
-    if (verdict !== undefined && verdict !== item.final) {
-      return undefined;
+  draft: ReviewDecisionDraft,
+): { verdict: Verdict } | { error: string } {
+  if (draft.action === "approve") {
+    if (draft.verdict !== undefined && draft.verdict !== item.final) {
+      return { error: "invalid verdict" };
     }
-    return item.final;
+    return { verdict: item.final };
   }
-  return verdict;
+  if (draft.verdict === undefined) {
+    return { error: "invalid decision" };
+  }
+  const lower = VERDICT_RANK[draft.verdict] < VERDICT_RANK[item.final];
+  if (draft.action === "escalate" && lower) {
+    return { error: "escalate cannot lower the verdict" };
+  }
+  if (draft.action === "override" && lower && !justified(draft)) {
+    return { error: "downgrade requires reviewer and note" };
+  }
+  return { verdict: draft.verdict };
 }
 
 async function handleDecision(
@@ -305,19 +329,25 @@ async function handleDecision(
     sendJson(res, 400, { error: "invalid JSON" });
     return;
   }
-  const input = reviewDecisionInputSchema.safeParse(parsed);
-  if (!input.success) {
+  const draft = reviewDecisionDraftSchema.safeParse(parsed);
+  if (!draft.success) {
     sendJson(res, 400, { error: "invalid decision" });
     return;
   }
-  const item = state.casesByKey.get(input.data.case_key);
+  const item = state.casesByKey.get(draft.data.case_key);
   if (item === undefined) {
     sendJson(res, 400, { error: "unknown case_key" });
     return;
   }
-  const verdict = resolveVerdict(item, input.data.action, input.data.verdict);
-  if (verdict === undefined || !verdictSchema.safeParse(verdict).success) {
-    sendJson(res, 400, { error: "invalid verdict" });
+  const resolved = resolveVerdict(item, draft.data);
+  if ("error" in resolved) {
+    sendJson(res, 400, { error: resolved.error });
+    return;
+  }
+  const verdict = resolved.verdict;
+  const input = reviewDecisionInputSchema.safeParse(parsed);
+  if (!input.success) {
+    sendJson(res, 400, { error: "invalid decision" });
     return;
   }
   const decision = compactDecision({
